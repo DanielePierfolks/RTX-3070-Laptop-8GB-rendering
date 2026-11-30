@@ -1195,6 +1195,11 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
+/// Whether the submitting thread is currently preparing a submission.
+pub(crate) fn preparing() -> bool {
+    SUBMITTING[0].load(Ordering::Relaxed) == 1
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline library's state and the calls running in it,
 /// and the trail.

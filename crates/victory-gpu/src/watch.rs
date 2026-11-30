@@ -1083,6 +1083,13 @@ fn note_hot(written: &[(usize, u16)]) {
     });
 }
 
+/// Whether the thread that asks the write watch early leaves a round out while
+/// a submission is being prepared (`VICTORY_EARLY_YIELD=0` disables; on by default).
+fn early_yields() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_YIELD").is_none_or(|v| v != "0"))
+}
+
 fn ask_early(every: std::time::Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     // So many rounds without a submission's asking: wait for one.
@@ -1092,6 +1099,9 @@ fn ask_early(every: std::time::Duration) {
     let mut last = 0u64;
     loop {
         std::thread::sleep(every);
+        if early_yields() && crate::host::preparing() {
+            continue;
+        }
         let pieces: Vec<usize> = {
             let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
             let now = ASKED.load(Relaxed);
@@ -1116,6 +1126,9 @@ fn ask_early(every: std::time::Duration) {
         let began = std::time::Instant::now();
         let mut asked = 0;
         for piece in pieces {
+            if early_yields() && crate::host::preparing() {
+                break;
+            }
             // (A submission's asking stands: what it holds is answered from
             // the journal, and costs nothing here.)
             if published(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE) {

@@ -1416,6 +1416,8 @@ extern "system" fn present(
             Shown { frame, resource, video, placement },
         );
         called.end();
+        #[cfg(windows)]
+        crate::cores::settle_title();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
@@ -1464,6 +1466,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::cores::settle_title();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]

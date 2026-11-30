@@ -202,6 +202,9 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Number of entries in `away` so [`HostHeap::texture_slot_here`] skips
+    /// locking on the common empty path.
+    away_count: std::sync::atomic::AtomicUsize,
     /// The slots [`HostHeap::texture_slot_gone`] gave up as streamed out
     /// (shown the neutral texture), until their memory is noted as mapped
     /// again: then they go first in the queue ([`HostHeap::texture_slots_remapped`]).
@@ -3446,6 +3449,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            away_count: std::sync::atomic::AtomicUsize::new(0),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
@@ -4267,10 +4271,12 @@ impl HostHeap {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
                 }
                 _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
+                    self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
                     return false;
                 }
             }
@@ -4704,9 +4710,12 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
+        if self.away_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
         let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
-        if !away.is_empty() {
-            away.remove(&index);
+        if away.remove(&index).is_some() {
+            self.away_count.store(away.len(), std::sync::atomic::Ordering::Release);
         }
     }
 
