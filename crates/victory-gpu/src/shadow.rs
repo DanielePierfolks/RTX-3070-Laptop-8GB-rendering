@@ -2694,13 +2694,14 @@ pub(crate) fn wait_spin() -> u64 {
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32));
+        if let Some(n) = asked {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {

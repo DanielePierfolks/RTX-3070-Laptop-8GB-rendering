@@ -963,7 +963,12 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// Concurrent CPU-heavy BCPack decodes in flight and cap so the remaining
+    /// workers stay free for fast non-BCPack geometry/interior/phone reads and
+    /// render/submit threads (`VICTORY_DSTORAGE_BCPACK_CAP=0` disables cap).
+    bcpack_in_flight: usize,
+    bcpack_limit: usize,
+    /// A start waited for staging space or BCPack concurrency cap since the last finish.
     starved: bool,
     /// [`staging_next`].
     next: bool,
@@ -1027,11 +1032,24 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+fn parse_bcpack_limit(value: Option<&str>, workers: usize) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => (workers / 2).max(2),
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: OnceLock<bool> = OnceLock::new();
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+    let workers = match number("VICTORY_DSTORAGE_WORKERS") {
+        Some(n) if n > 0 => n as usize,
+        _ => victory_gpu::off_the_frames_cores(),
+    };
     let scheduler = SCHEDULER.get_or_init(|| Scheduler {
         lanes: Mutex::new(Lanes {
             lanes: HashMap::new(),
@@ -1039,6 +1057,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             next_seq: 0,
             staged: 0,
             staging: STAGING,
+            bcpack_in_flight: 0,
+            bcpack_limit: parse_bcpack_limit(
+                std::env::var("VICTORY_DSTORAGE_BCPACK_CAP").ok().as_deref(),
+                workers,
+            ),
             starved: false,
             next: staging_next(),
             clock: [0; 3],
@@ -1064,11 +1087,6 @@ fn scheduler() -> Option<&'static Scheduler> {
         // priority the workers take the processors nobody of the frame wants. The process
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
-        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => victory_gpu::off_the_frames_cores(),
-        };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
@@ -1513,10 +1531,29 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
+        let bcpack_full = self.bcpack_in_flight >= self.bcpack_limit;
+        let eligible = |l: &Lane| -> bool {
+            let Some((_, read)) = l.reads.front() else {
+                return false;
+            };
+            !(bcpack_full && read.request.options & BCPACK != 0)
+        };
+        let Some((_, class)) = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| eligible(l))
+            .map(|(_, l)| (self.clock[l.class], l.class))
+            .min()
+        else {
+            if self.lanes.values().any(|l| !l.reads.is_empty()) {
+                self.starved = true;
+            }
+            return None;
+        };
+        let (_, _, mut id) = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.class == class && eligible(l))
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         if self.next
@@ -1530,6 +1567,10 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (_, read) = lane.reads.front()?;
+        if bcpack_full && read.request.options & BCPACK != 0 {
+            self.starved = true;
+            return None;
+        }
         let staging = staging_bytes(&read.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -1542,6 +1583,9 @@ impl Lanes {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
         self.staged += staging;
+        if request.options & BCPACK != 0 {
+            self.bcpack_in_flight += 1;
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -1557,11 +1601,14 @@ impl Lanes {
         })
     }
 
-    /// Whether a lane's head read has room in staging.
+    /// Whether a lane's head read has room in staging (and respects BCPack cap).
     fn fits(&self, id: u64) -> bool {
         let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
             return false;
         };
+        if self.bcpack_in_flight >= self.bcpack_limit && read.request.options & BCPACK != 0 {
+            return false;
+        }
         self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
     }
 
@@ -1592,6 +1639,9 @@ impl Lanes {
         drop(file);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
+        if request.options & BCPACK != 0 {
+            self.bcpack_in_flight = self.bcpack_in_flight.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&id) {
             lane.running.remove(&seq);
             if let Some((hr, record)) = error {
@@ -3990,6 +4040,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            bcpack_in_flight: 0,
+            bcpack_limit: usize::MAX,
             starved: false,
             next: false,
             clock: [0; 3],
@@ -4594,6 +4646,41 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn bcpack_limit_defaults_to_half_workers_and_zero_disables_cap() {
+        assert_eq!(parse_bcpack_limit(None, 24), 12);
+        assert_eq!(parse_bcpack_limit(None, 2), 2);
+        assert_eq!(parse_bcpack_limit(Some("0"), 24), usize::MAX);
+        assert_eq!(parse_bcpack_limit(Some("4"), 24), 4);
+        assert_eq!(parse_bcpack_limit(Some("bad"), 16), 8);
+    }
+
+    #[test]
+    fn bcpack_cap_lets_non_bcpack_lanes_run_when_saturated() {
+        let mut l = lanes(STAGING);
+        l.bcpack_limit = 1;
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        read(&mut l, 0, 2, 100);
+        read(&mut l, 0, 2, 100);
+        read(&mut l, 1, 0, 100);
+        l.submit(0, false);
+        l.submit(1, false);
+
+        let bc1 = l.start().unwrap();
+        assert_eq!(bc1.lane, 0);
+        // Second BCPack on lane 0 waits on cap; non-BCPack lane 1 must still start.
+        let plain = l.start().unwrap();
+        assert_eq!(plain.lane, 1);
+        assert!(l.start().is_none());
+        l.finish(plain, Ok(()));
+        assert!(l.start().is_none());
+        l.finish(bc1, Ok(()));
+        let bc2 = l.start().unwrap();
+        assert_eq!(bc2.lane, 0);
+        l.finish(bc2, Ok(()));
     }
 }
 
