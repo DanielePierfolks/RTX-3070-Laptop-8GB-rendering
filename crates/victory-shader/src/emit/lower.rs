@@ -378,6 +378,8 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+use super::lds::{SplitLdsPhase, split_lds_step};
+
 /// Stable identity of a texture heap-index expression, used to avoid emitting
 /// duplicate [`Lower::mark_sampled`] blocks along dominated IR paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -502,6 +504,8 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// Intra-block synchronization phase for `split_lds` when `opt::BARRIERS` is on.
+    split_lds_phase: SplitLdsPhase,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`super::lds::analyze`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -1811,6 +1815,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            split_lds_phase: SplitLdsPhase::Unknown,
             lds_meet,
             uav_before_inst: uav_ord.before_inst,
             uav_before_exit: uav_ord.before_exit,
@@ -2677,6 +2682,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.split_lds_phase = SplitLdsPhase::Unknown;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -5000,6 +5006,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.split_lds_phase = SplitLdsPhase::Unknown;
         #[cfg(test)]
         {
             self.group_barriers += 1;
@@ -6881,6 +6888,7 @@ impl<'a> Lower<'a> {
             && !self.lds_unordered.contains(&(b, i))
         {
             if self.lds_looped.contains(&(b, i)) {
+                self.split_lds_phase = SplitLdsPhase::Unknown;
                 // (in a loop the host waves take each on its own: a fence, no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
@@ -6904,11 +6912,41 @@ impl<'a> Lower<'a> {
                     }
                     self.lds_run = Some(write);
                 } else {
-                    // the two host waves of a console wave meet before each LDS access: what the
-                    // other half wrote is visible, and what it still reads is not overwritten
-                    self.meet();
+                    let opt_barriers = super::shader_opt() & super::bitcode::opt::BARRIERS != 0;
+                    let addr_v = if let Fields::Ds {
+                        addr: Some(Operand::Vector { reg, .. }),
+                        ..
+                    } = inst.fields
+                        && let Some(addr_val) = inst.read(Reg::V(reg))
+                        && let Some(&Val::I32(v)) = self.vals.get(&addr_val)
+                    {
+                        Some((addr_val, v))
+                    } else {
+                        None
+                    };
+                    let (skip, next_phase) = split_lds_step(
+                        self.split_lds_phase,
+                        inst,
+                        opt_barriers,
+                        false,
+                        &self.s.m,
+                        addr_v,
+                    );
+                    if !skip {
+                        self.meet();
+                    }
+                    self.split_lds_phase = next_phase;
                 }
             }
+        } else if matches!(
+            inst.fields,
+            Fields::Buffer { .. }
+                | Fields::Image { .. }
+                | Fields::Flat { .. }
+                | Fields::Smem { .. }
+                | Fields::Exp { .. }
+        ) {
+            self.split_lds_phase = SplitLdsPhase::Unknown;
         }
         let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
             self.uav_sync();
@@ -6964,6 +7002,11 @@ impl<'a> Lower<'a> {
                             self.group_barriers += 1;
                         }
                     }
+                    self.split_lds_phase = if waits {
+                        SplitLdsPhase::Synced
+                    } else {
+                        SplitLdsPhase::Unknown
+                    };
                 }
                 Ok(())
             }
@@ -7036,6 +7079,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.split_lds_phase = SplitLdsPhase::Unknown;
         if self.half_meet {
             self.cur = self.order_waves(self.cur, self.reached_by_group());
         } else {
