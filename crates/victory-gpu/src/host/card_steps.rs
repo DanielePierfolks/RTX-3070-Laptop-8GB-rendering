@@ -499,7 +499,7 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
     }
     let span = |w: &Writer| w.shadow.as_ref().map_or((0, 0), |s| s.span());
     for list in runs {
-        for step in list.deferred().copies.iter() {
+        for step in list.deferred().steps().iter() {
             match step {
                 Step::Refresh(shadow, at, len) => {
                     for w in copies.iter().filter(|w| meet((w.from, w.to), (*at, *at + *len))) {
@@ -846,7 +846,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // Fills that take a copy's bytes are not stopped by flights.
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -899,7 +899,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.deferred().steps().iter().any(|s| matches!(s, Step::Placed(_))))?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -940,7 +940,7 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
+    match list.deferred().steps().get(step.1)? {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
@@ -987,7 +987,7 @@ fn show_placed(
             _ => None,
         };
         let placed = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0).and_then(|list| {
-            match list.deferred().copies.get(steps[p].1) {
+            match list.deferred().steps().get(steps[p].1) {
                 Some(Step::Placed(placed)) => Some((placed.shadow.clone(), matches!(placed.waits(written), place::Waits::Yes))),
                 _ => None,
             }
@@ -2109,7 +2109,7 @@ impl Host {
         if late::on() {
             for list in runs {
                 let at = std::ptr::from_ref::<HostList>(list) as usize;
-                for (i, step) in list.deferred().copies.iter().enumerate() {
+                for (i, step) in list.deferred().steps().iter().enumerate() {
                     if let &Step::Fill(dst, src, len, _) = step
                         && !steps.contains(&(at, i))
                     {
@@ -3056,11 +3056,11 @@ void main() {
         // and poison all surrounding bytes of the `shared_scratch` chunk.
         let chunk_ptr = list.shared_scratch.lock().unwrap().chunks[0].0.data as *mut u8;
         assert!(matches!(
-            list.deferred().copies[1],
+            list.deferred().steps()[1],
             Step::Fill(dst, src, 0x20, Some(FillTo::Buffer(_, 256)))
                 if dst == chunk_ptr as usize + 256 && src == cpu_base + 0x30
         ));
-        list.deferred().copies.clear();
+        list.deferred().steps().clear();
         // SAFETY: `chunk_ptr` maps `SCRATCH_FIRST` bytes of the shared chunk.
         let chunk_slice = unsafe { std::slice::from_raw_parts_mut(chunk_ptr, 1024) };
         chunk_slice.fill(0xa5);
