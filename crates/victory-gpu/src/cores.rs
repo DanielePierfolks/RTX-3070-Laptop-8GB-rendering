@@ -766,85 +766,117 @@ struct TitleThread {
     given: i32,
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The process's next thread after `thread` (null: its first), opened
+    /// with `access`.
+    fn NtGetNextThread(
+        process: *mut std::ffi::c_void,
+        thread: *mut std::ffi::c_void,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
 /// Caps title threads above normal (`VICTORY_TITLE_PRIORITY_MOST=1` default)
 /// so they do not preempt `victory-submit` and its helpers.
+///
+/// Runs on its own thread walking only this process's threads
+/// (`NtGetNextThread`) instead of calling `CreateToolhelp32Snapshot` every
+/// two seconds on Present (which stalled Present by ~55 ms).
 pub(crate) fn settle_title() {
-    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadPriority, OpenThread, SetThreadPriority,
-        THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
-    };
-    const UNKNOWN: i32 = 0x7fff_ffff;
-    let asked = title_priorities();
-    let code = match asked {
-        TitlePriorities::AsSet => i32::MIN,
-        TitlePriorities::Most(n) => n,
-        TitlePriorities::Flat => i32::MAX,
-    };
-    static WAS: AtomicI32 = AtomicI32::new(i32::MIN);
-    static LOOKED: AtomicU64 = AtomicU64::new(0);
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    static THREADS: std::sync::Mutex<(Vec<TitleThread>, Vec<u32>)> =
-        std::sync::Mutex::new((Vec::new(), Vec::new()));
-    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
-    let changed = WAS.swap(code, Relaxed) != code;
-    let look = LOOKED.load(Relaxed) == 0 || now.saturating_sub(LOOKED.load(Relaxed)) >= 2000;
-    if !changed && !look {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if title_priorities() == TitlePriorities::AsSet {
         return;
     }
-    if asked == TitlePriorities::AsSet && LOOKED.load(Relaxed) == 0 {
-        return;
-    }
-    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    let (title, others) = &mut *threads;
-    let mut new = 0;
-    if look {
-        LOOKED.store(now.max(1), Relaxed);
-        const START: i32 = 9;
-        // SAFETY: enumerates current process's threads once every 2s to track
-        // only threads starting inside `victory-image-*.dll`.
-        unsafe {
-            let own = GetCurrentProcessId();
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot != INVALID_HANDLE_VALUE {
-                let mut entry = THREADENTRY32 {
-                    dwSize: size_of::<THREADENTRY32>() as u32,
-                    ..Default::default()
-                };
-                let mut more = Thread32First(snapshot, &mut entry) != 0;
-                while more {
-                    let id = entry.th32ThreadID;
-                    if entry.th32OwnerProcessID == own
-                        && !others.contains(&id)
-                        && !title.iter().any(|t| t.id == id)
-                    {
-                        let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id);
-                        let mut start = 0usize;
-                        if !thread.is_null()
-                            && NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0
-                            && in_title_image(start)
-                        {
-                            let set = GetThreadPriority(thread);
-                            title.push(TitleThread { id, handle: thread as usize, set, given: set });
-                            new += 1;
-                        } else {
-                            if !thread.is_null() {
-                                CloseHandle(thread);
-                            }
-                            others.push(id);
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-title-priorities".into()).spawn(|| {
+            let mut title: Vec<TitleThread> = Vec::new();
+            let mut others: Vec<u32> = Vec::new();
+            let mut was = None;
+            let mut said = false;
+            let mut round = 0u32;
+            loop {
+                let asked = title_priorities();
+                let changed = was != Some(asked);
+                was = Some(asked);
+                let new = if round.is_multiple_of(8) { title_threads(&mut title, &mut others) } else { 0 };
+                round = round.wrapping_add(1);
+                if changed || new != 0 || round % 8 == 1 {
+                    let lowered = title_given(&mut title, asked);
+                    if (changed && !title.is_empty()) || (title.len() >= 40 && !std::mem::replace(&mut said, true)) {
+                        let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+                        for thread in &title {
+                            *by.entry(thread.set).or_default() += 1;
                         }
+                        tracing::info!(
+                            asked = ?asked,
+                            threads = title.len(),
+                            new,
+                            changed = lowered,
+                            as_the_title_set_them = ?by,
+                            "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
+                        );
                     }
-                    more = Thread32Next(snapshot, &mut entry) != 0;
                 }
-                CloseHandle(snapshot);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    });
+}
+
+fn title_threads(title: &mut Vec<TitleThread>, others: &mut Vec<u32>) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetThreadId, GetThreadPriority, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    const START: i32 = 9;
+    let mut new = 0;
+    let mut thread = std::ptr::null_mut();
+    // SAFETY: our own process's threads, one handle at a time; handles of the
+    // title's threads stay open, others are closed.
+    unsafe {
+        loop {
+            let mut next = std::ptr::null_mut();
+            let status = NtGetNextThread(
+                GetCurrentProcess(),
+                thread,
+                THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
+                0,
+                0,
+                &mut next,
+            );
+            if !thread.is_null() && !title.iter().any(|t| t.handle == thread as usize) {
+                CloseHandle(thread);
+            }
+            if status < 0 || next.is_null() {
+                break;
+            }
+            thread = next;
+            let id = GetThreadId(thread);
+            if others.contains(&id) || title.iter().any(|t| t.id == id) {
+                continue;
+            }
+            let mut start = 0usize;
+            if NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0
+                && in_title_image(start)
+            {
+                let set = GetThreadPriority(thread);
+                title.push(TitleThread { id, handle: thread as usize, set, given: set });
+                new += 1;
+            } else {
+                others.push(id);
             }
         }
     }
+    new
+}
+
+fn title_given(title: &mut [TitleThread], asked: TitlePriorities) -> usize {
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+    const UNKNOWN: i32 = 0x7fff_ffff;
     let mut lowered = 0;
     for thread in title.iter_mut() {
         // SAFETY: `thread.handle` is kept open for this title thread.
@@ -867,20 +899,7 @@ pub(crate) fn settle_title() {
         thread.given = want;
         lowered += usize::from(want != thread.set);
     }
-    if (changed && !title.is_empty()) || (title.len() >= 40 && SAID.swap(1, Relaxed) == 0) {
-        let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
-        for thread in title.iter() {
-            *by.entry(thread.set).or_default() += 1;
-        }
-        tracing::info!(
-            asked = ?asked,
-            threads = title.len(),
-            new,
-            changed = lowered,
-            as_the_title_set_them = ?by,
-            "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
-        );
-    }
+    lowered
 }
 
 #[cfg(test)]

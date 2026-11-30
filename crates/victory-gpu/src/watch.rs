@@ -3306,16 +3306,21 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
-/// What shaders wrote is about to go into title memory at `[at, at + len)`.
-pub(crate) fn landing(at: usize, len: usize) {
-    landing_open_guards(at, len);
-    landed_direct(&[(at, len)]);
+fn parse_land_rest_ms(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse().ok()).unwrap_or(50)
 }
 
-/// Opens any guarded blocks in `[at, at + len)` before a direct landing write.
-pub(crate) fn landing_open_guards(at: usize, len: usize) {
+/// How long a block opened by [`landing`] rests open (`VICTORY_LAND_REST_MS`,
+/// default 50 ms; `0` opts out to immediate re-guarding on next asking).
+fn land_rest() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| parse_land_rest_ms(std::env::var("VICTORY_LAND_REST_MS").ok().as_deref())))
+}
+
+fn open_with_rest(at: usize, len: usize, rest: std::time::Duration, gate: bool) {
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
+        let _gate = gate.then(protect_write);
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
@@ -3324,7 +3329,25 @@ pub(crate) fn landing_open_guards(at: usize, len: usize) {
             crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
         }
         let _ = opened;
+        if !rest.is_zero() {
+            let now = std::time::Instant::now();
+            for block in at / BLOCK..last {
+                let kept = g.opened.get(&block).map_or(std::time::Duration::ZERO, |&(_, hot)| hot);
+                g.opened.insert(block, (now, kept.max(rest)));
+            }
+        }
     }
+}
+
+/// What shaders wrote is about to go into title memory at `[at, at + len)`.
+pub(crate) fn landing(at: usize, len: usize) {
+    landing_open_guards(at, len);
+    landed_direct(&[(at, len)]);
+}
+
+/// Opens any guarded blocks in `[at, at + len)` before a direct landing write.
+pub(crate) fn landing_open_guards(at: usize, len: usize) {
+    open_with_rest(at, len, land_rest(), false);
 }
 
 /// Notes direct landing spans `(at, len)` in `LANDED` (including aliased views)
@@ -3993,17 +4016,29 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    let (g, written) = guard_locked(guards_timed(), first, last);
+    drop(g);
+    Some(written)
+}
+
+/// [`guard`] over view-memory blocks `[first, last)` starting with `g` held;
+/// returns the guard lock and the blocks that were written. Callers hold
+/// `[first, last)` in [`ASKING`].
+fn guard_locked(
+    mut g: std::sync::MutexGuard<'static, Guards>,
+    first: usize,
+    last: usize,
+) -> (std::sync::MutexGuard<'static, Guards>, Vec<usize>) {
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let mut g = guards_timed();
     if clean_or_held(&g, first, last) && !unsettled(first, last) {
         if !BESIDE.any(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
-            return Some(Vec::new());
+            return (g, Vec::new());
         }
         // Every block in the range is already guarded+clean or a known
         // placeholder hole; only blocks written beside the guards (e.g.
@@ -4020,13 +4055,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 written.push(block);
             }
         }
-        drop(g);
         #[cfg(feature = "diagnostics")]
         {
             tally(3, 1);
             crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
         }
-        return Some(written);
+        return (g, written);
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
@@ -4122,10 +4156,94 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let soft = get_soft(&mut soft_cache, first, last);
         protect(&mut g, from, to, soft);
     }
-    drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    (g, written)
+}
+
+/// Whether a submission guards refreshed view-memory ranges together on the
+/// submitting thread after `ask_once` (`VICTORY_GUARD_BATCH=0` disables).
+fn guard_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Guards all view-memory `ranges` `(start, end)` refreshed by a submission in
+/// one batched pass on the submitting thread, noting written pages in the
+/// journal and publishing clean blocks so per-refresh [`writes`] calls can take
+/// the lock-free published fast path instead of contending on the guards lock.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !guard_batch()
+        || !light()
+        || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    {
+        return;
+    }
+    let mut blocks: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / BLOCK, end.div_ceil(BLOCK)))
+        .collect();
+    {
+        let j = journal();
+        blocks.retain(|&(first, last)| !ahead_contains(&j.ahead, first, last));
+    }
+    if blocks.len() < 2 {
+        return;
+    }
+    if soft().is_none() {
+        for &(first, last) in &blocks {
+            materialize(first * BLOCK, (last - first) * BLOCK);
+        }
+    }
+    install();
+    {
+        let g = guards_timed();
+        blocks.retain(|&(first, _)| {
+            PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first)
+        });
+    }
+    if blocks.len() < 2 {
+        return;
+    }
+    let blocks = merged(blocks);
+    let _held = if blocks.len() > 8 {
+        Err(Asking::hold_all())
+    } else {
+        Askings::hold_or_all(blocks.clone())
+    };
+    let mut written = Vec::new();
+    let mut pub_spans: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    if unlocked_protect() {
+        for &(first, last) in &blocks {
+            if let Some((w, pub_ok)) = guard_with_pub(first * BLOCK, last * BLOCK) {
+                written.extend(w);
+                if pub_ok {
+                    pub_spans.push((first, last));
+                }
+            }
+        }
+    } else {
+        let mut g = guards_timed();
+        for &(first, last) in &blocks {
+            let (back, w) = guard_locked(g, first, last);
+            g = back;
+            written.extend(w);
+            pub_spans.push((first, last));
+        }
+        drop(g);
+    }
+    if !written.is_empty() {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &page in &written {
+            j.note(page, WHOLE, now);
+        }
+    }
+    for (first, last) in pub_spans {
+        publish_range(first, last);
+    }
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -4468,19 +4586,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
-        let _gate = protect_write();
-        let mut g = guards_timed();
-        let opened = open(&mut g, at, at.saturating_add(len));
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
-        }
-        let _ = opened;
-    }
+    open_with_rest(at, len, std::time::Duration::ZERO, true);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -7568,9 +7674,24 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<3>(50, ALL);
     }
 
+    #[test]
+    fn no_write_to_views_is_lost_with_batched_guards() {
+        let _one = crate::watch::one_view_test();
+        writes_to_views_are_not_lost_with::<1>(0, 0, true);
+        writes_to_views_are_not_lost_with::<3>(0, 0, true);
+        writes_to_views_are_not_lost_with::<1>(50, 0, true);
+        writes_to_views_are_not_lost_with::<3>(0, u32::MAX, true);
+    }
+
     /// `unlocked`: a bit for each writing thread whose faults take no lock;
     /// the one that maps a view and writes it has the top bit.
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
+        writes_to_views_are_not_lost_with::<VIEWS>(rest, unlocked, false);
+    }
+
+    /// [`writes_to_views_are_not_lost`], optionally preceding half of the
+    /// reads with a batched [`super::guard_ahead`] call over two ranges.
+    fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, unlocked: u32, batched: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -7696,6 +7817,15 @@ mod many_askers_tests {
                                 *l = now;
                             }
                             continue;
+                        }
+                        if batched && next(2) == 0 {
+                            let other = if VIEWS > 1 {
+                                (all[(asked + 1) % VIEWS] + from * PAGE, all[(asked + 1) % VIEWS] + to * PAGE)
+                            } else {
+                                let o = (page + PAGES / 2) % PAGES;
+                                (at + o * PAGE, at + (o + 1) * PAGE)
+                            };
+                            super::guard_ahead(&[(at + from * PAGE, at + to * PAGE), other]);
                         }
                         let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                         let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
@@ -7973,6 +8103,45 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn land_rest_parser_defaults_to_50ms_and_allows_zero_opt_out() {
+        assert_eq!(super::parse_land_rest_ms(None), 50);
+        assert_eq!(super::parse_land_rest_ms(Some("invalid")), 50);
+        assert_eq!(super::parse_land_rest_ms(Some(" 0 ")), 0);
+        assert_eq!(super::parse_land_rest_ms(Some("120")), 120);
+    }
+
+    #[test]
+    fn landing_marks_opened_blocks_resting() {
+        let _one = crate::watch::one_view_test();
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: pagefile section of two blocks, mapped read-write and unmapped cleanly.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * super::BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * super::BLOCK).Value as usize;
+            (section, view)
+        };
+        assert_ne!(view, 0);
+        assert!(super::guard(view, view + 2 * super::BLOCK).is_some());
+        super::landing(view + 100, 64);
+        assert!(super::guards().rests(view / super::BLOCK, std::time::Duration::ZERO));
+
+        super::title_memory_unmapping(view, 2 * super::BLOCK);
+        // SAFETY: our test view and section.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            CloseHandle(section);
+        }
     }
 }
 
