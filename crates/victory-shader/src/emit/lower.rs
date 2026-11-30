@@ -76,6 +76,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::code_table`].
+    pub code_table: Vec<u32>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// See [`super::HostShader::tlas_srvs`].
@@ -593,9 +595,11 @@ struct Lower<'a> {
     /// Values written in a section that code outside it reads.
     section_out: HashSet<Value>,
     mode16: round16::Mode,
-    /// The program's constant table, its first byte from
-    /// [`code_table_start`]: global, first byte, dwords.
+    /// The program's constant table (the code from the first byte read
+    /// through `s_getpc_b64` on): handle or global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// The table's dwords when it is read from [`super::shader::SLOT_CODE_TABLE`].
+    code_words: Vec<u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1350,6 +1354,13 @@ fn whole_wave_side_effect(inst: &Inst) -> bool {
 /// time a frame instead of 18 to 19 on the Series X profile, with the picture
 /// unchanged (A/B on #550); a computed load below the start reads the last
 /// dword there, not the code's bytes. The switch is in the shader cache's key.
+/// `VICTORY_CODE_TABLE_PRIVATE=1`: constant tables stay inside the shader
+/// (see [`super::shader::SLOT_CODE_TABLE`]).
+fn code_table_private() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_PRIVATE").is_some_and(|v| v == "1"))
+}
+
 pub(super) fn code_table_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_AFTER").is_some_and(|v| v == "1"))
@@ -1865,6 +1876,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
+            code_words: Vec::new(),
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
@@ -1941,10 +1953,16 @@ impl<'a> Lower<'a> {
                 if words.is_empty() {
                     return Err("a code table past the code");
                 }
-                let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
-                let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
-                let init = self.s.m.aggregate(arr, &elems);
-                let g = self.s.m.constant_global("code", init);
+                let g = if code_table_private() {
+                    let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
+                    let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
+                    let init = self.s.m.aggregate(arr, &elems);
+                    self.s.m.constant_global("code", init)
+                } else {
+                    let h = self.s.root_srv_handle(super::shader::SLOT_CODE_TABLE);
+                    self.code_words = words.clone();
+                    h
+                };
                 let t = (g, first, words.len() as u32);
                 self.code_table = Some(t);
                 t
@@ -1958,6 +1976,14 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(len - 1);
         let over = self.s.m.cmp(c, pred::IUGT, index, last);
         let index = self.s.m.select(c, over, last, index);
+        if !self.code_words.is_empty() {
+            let at = self.s.m.bin(c, Bin::Shl, index, two);
+            let (iu, one, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[g, at, iu, one, align]);
+            let x = self.s.m.extract(c, r, 0);
+            return Ok(self.as_int(x));
+        }
         let at = self.s.m.element(c, g, index);
         Ok(self.s.m.load(c, at))
     }
@@ -2701,6 +2727,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
+        let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet_refuse {
@@ -2718,6 +2745,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            code_table,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]

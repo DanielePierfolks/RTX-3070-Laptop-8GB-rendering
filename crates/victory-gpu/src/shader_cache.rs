@@ -20,7 +20,7 @@ use victory_shader::{HwStage, RootType};
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 48] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -104,6 +104,7 @@ const KEYED: [&str; 47] = [
     "VICTORY_DEFRAG",
     "VICTORY_SAFE_SINGLE_WAVE",
     "VICTORY_CODE_TABLE_AFTER",
+    "VICTORY_CODE_TABLE_PRIVATE",
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_ONLY",
     "VICTORY_WAVE_FOLDED_SKIP",
@@ -511,7 +512,9 @@ fn root_type(code: u32) -> RootType {
 
 /// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    let rq = ray_queries_len(&s.ray_queries);
+    let ct = if s.code_table.is_empty() { 0 } else { 4 + 4 * s.code_table.len() };
+    44 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
@@ -519,7 +522,8 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
-        + ray_queries_len(&s.ray_queries)
+        + rq
+        + ct
 }
 
 /// With `VICTORY_HW_RT=1`: the ray queries' record after the rest, none for
@@ -590,7 +594,10 @@ fn encode(s: &HostShader) -> Vec<u8> {
         }
     }
     let q = &s.ray_queries;
-    if ray_queries_len(q) > 0 {
+    let has_rq = ray_queries_len(q) > 0;
+    let has_ct = !s.code_table.is_empty();
+    word(&mut out, u32::from(has_rq) | (u32::from(has_ct) << 1));
+    if has_rq {
         word(&mut out, q.tlas_srvs.len() as u32);
         for &(tlas, table, dword) in &q.tlas_srvs {
             word(&mut out, u32::from(tlas));
@@ -602,6 +609,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         let why = q.why.as_deref().unwrap_or("");
         word(&mut out, why.len() as u32);
         out.extend(why.as_bytes());
+    }
+    if has_ct {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
     }
     out
 }
@@ -678,7 +691,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         });
     }
     let mut ray_queries = victory_shader::emit::RayQueries::default();
-    if !r.0.is_empty() {
+    let mut code_table = Vec::new();
+    let ext_mask = r.word()?;
+    if (ext_mask & !3) != 0 {
+        return None;
+    }
+    if (ext_mask & 1) != 0 {
         let n = r.count(12)?;
         for _ in 0..n {
             ray_queries.tlas_srvs.push((
@@ -695,6 +713,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
     }
+    if (ext_mask & 2) != 0 {
+        let n = r.count(4)?;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -706,6 +731,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         ray_queries,
+        code_table,
     })
 }
 
@@ -741,6 +767,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            code_table: vec![7, 0xdead_beef],
         }
     }
 
@@ -946,7 +973,8 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        empty.code_table.clear();
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -1080,12 +1108,6 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
-            // The differential fuzzer's (oracle_tests.rs): how many programs, from
-            // which seed, which shapes it leaves out, where it writes its cases.
-            "VICTORY_ORACLE_RUNS",
-            "VICTORY_ORACLE_SEED",
-            "VICTORY_ORACLE_AVOID",
-            "VICTORY_ORACLE_OUT",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
