@@ -12983,13 +12983,16 @@ impl HostList {
                 {
                     copies += 1;
                 }
-                if join_copies() && batch.join_copy((dst, src, len)) {
+                if join_copies() && batch.copy.is_some_and(|c| continues(c, (dst, src, len))) {
+                    batch.title_written_at(dst, len);
+                    if !batch.join_copy((dst, src, len)) {
+                        batch.copy = Some((dst, src, len));
+                    }
                     bytes += len as u64;
                     continue;
                 }
                 batch.flush_copy();
-                batch.fill();
-                batch.title_written();
+                batch.title_written_at(dst, len);
                 batch.copy = Some((dst, src, len));
                 if !join_copies() {
                     batch.flush_copy();
@@ -13036,9 +13039,10 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
+                    } else {
+                        batch.fill();
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -13106,7 +13110,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_at(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -13525,8 +13529,8 @@ struct Batch {
     /// comparisons a frame.
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// or due to be, mapped to their `(start, end)` span in title memory.
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -14093,16 +14097,58 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.texture_due_at(staging, (0, usize::MAX))
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// Whether `staging` reading `(at, len)` of title memory is still to be
+    /// refreshed in this submission (and notes its title-memory span refreshed).
+    fn texture_due_at<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures
+            .insert(
+                std::sync::Arc::as_ptr(staging) as *const () as usize,
+                (at, at.saturating_add(len)),
+            )
+            .is_none()
+    }
+
+    /// Before a step that writes title memory anywhere: pending refreshes are
+    /// done first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a step that writes title memory in `[dst, dst + len)`: only
+    /// pending fills, due textures, or buffer refreshes that read
+    /// `[dst, dst + len)` need to flush beforehand, and only `ahead` or
+    /// `textures` spans overlapping `[dst, dst + len)` are invalidated.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        if self
+            .fills
+            .iter()
+            .any(|&(_, src, f_len)| src < end && dst < src.saturating_add(f_len))
+        {
+            self.fill();
+        }
+        if self.due.iter().any(|staging| {
+            let (at, bytes) = staging.memory();
+            at < end && dst < at.saturating_add(bytes)
+        }) {
+            self.refresh_textures();
+        }
+        let touches_refresh = self
+            .refreshes
+            .iter()
+            .any(|&(_, from, to)| from < end && dst < to);
+        if touches_refresh {
+            self.flush();
+        }
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        self.textures.retain(|_, &mut (from, to)| to <= dst || end <= from);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -14126,7 +14172,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.texture_due_at(staging, staging.memory()) {
                             due.push(staging.clone());
                         }
                     }
@@ -20158,6 +20204,22 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    #[test]
+    fn title_writes_at_range_only_invalidate_overlapping_textures() {
+        let mut batch = Batch::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // An unrelated buffer copy does not invalidate either texture.
+        batch.title_written_at(0x2000, 0x100);
+        assert!(!batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // A copy overlapping `a` makes only `a` due again.
+        batch.title_written_at(0x1800, 0x100);
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
     }
 
     /// The hashing a submission does for textures in physical-page memory,
