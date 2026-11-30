@@ -234,6 +234,8 @@ mod facewatch;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod vrs;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]

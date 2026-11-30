@@ -672,6 +672,8 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Cached host VRS key last bound on this list (`crate::vrs`).
+    vrs_key: u64,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -2069,6 +2071,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.vrs_key = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2114,6 +2117,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.vrs_key = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2738,6 +2742,18 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        let (vp_w, vp_h) = self
+            .viewports
+            .first()
+            .map_or((0, 0), |v| (v.Width.max(0.0) as u32, v.Height.max(0.0) as u32));
+        crate::vrs::apply_for_draw(
+            list,
+            self.targets.len(),
+            self.depth != 0 && p.depth_write,
+            vp_w,
+            vp_h,
+            &mut self.vrs_key,
+        );
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
