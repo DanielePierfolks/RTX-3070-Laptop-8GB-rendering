@@ -2079,6 +2079,23 @@ impl Bits {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+/// The guards' `clean` and `held` sets, mirrored bit for bit (`Blocks::mirrored`),
+/// for read-only looks that avoid taking the guards' lock (`guards_lockfree`).
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
+fn parse_guards_lockfree(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether read-only guard and publish checks inspect [`CLEAN_BITS`] and
+/// [`HELD_BITS`] without taking the guards' lock (`VICTORY_GUARDS_LOCKFREE=0`
+/// opts out to the locked path).
+fn guards_lockfree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_guards_lockfree(std::env::var_os("VICTORY_GUARDS_LOCKFREE").as_deref()))
+}
+
 /// Blocks whose protection change is in flight outside `GUARDS` (`guard_with_pub` / `protect_unlocked`).
 /// Set while `GUARDS` is held before dropping it; faults on these blocks wait briefly until cleared.
 static PROTECTING: Bits = Bits::new();
@@ -2556,6 +2573,26 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// An asking made blocks in `[first, last)` clean (or confirmed known
 /// placeholder holes) and noted any writes in the journal.
 fn publish_range(first: usize, last: usize) {
+    if guards_lockfree() {
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            let ok = (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & mask;
+            let eligible = ok & !(OPENING.word(word) | TOLD.word(word) | PROTECTING.word(word));
+            if eligible != 0 {
+                PUBLISHED.set_word(word, eligible);
+                // Re-check after setting `PUBLISHED`: a concurrent taker clears the
+                // mirror before clearing `PUBLISHED`, and a concurrent fault or
+                // protect sets `BESIDE`, `OPENING`, `TOLD`, or `PROTECTING`.
+                let still_ok = (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & eligible;
+                let cancel = (eligible & !still_ok)
+                    | ((BESIDE.word(word) | OPENING.word(word) | TOLD.word(word) | PROTECTING.word(word)) & eligible);
+                if cancel != 0 {
+                    PUBLISHED.clear_word(word, cancel);
+                }
+            }
+        }
+        return;
+    }
     let g = guards();
     if unlocked_protect() {
         for word in first / 64..last.div_ceil(64) {
@@ -2761,6 +2798,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
+        g.told.insert(block);
         PUBLISHED.clear(block);
     }
 }
@@ -2862,7 +2900,9 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+/// With an optional lock-free mirror of its bits, kept by `insert`, `remove`,
+/// and `insert_all` under the guards' lock ([`guards_lockfree`]).
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -2870,7 +2910,13 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks(BTreeMap::new(), None)
+    }
+
+    /// A set whose bits `bits` mirrors: set after a block goes in, cleared
+    /// as it goes out (before whoever takes it out clears [`PUBLISHED`]).
+    const fn mirrored(bits: &'static Bits) -> Blocks {
+        Blocks(BTreeMap::new(), Some(bits))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -2887,7 +2933,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word |= 1 << (block % 64);
-        was != *word
+        let new = was != *word;
+        if new && let Some(bits) = self.1 {
+            bits.set(block);
+        }
+        new
     }
 
     /// Whether it was there.
@@ -2898,7 +2948,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word &= !(1 << (block % 64));
-        was != *word
+        let there = was != *word;
+        if there && let Some(bits) = self.1 {
+            bits.clear(block);
+        }
+        there
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
@@ -2917,6 +2971,9 @@ impl Blocks {
                 piece[word_idx] |= in_word(word_idx * 64, from, to);
             }
             block = piece_end;
+        }
+        if let Some(bits) = self.1 {
+            bits.set_all(blocks.start, blocks.end);
         }
     }
 
@@ -3114,6 +3171,10 @@ struct Guards {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Absent blocks the runtime told of memory in ([`title_memory_allocated`]):
+    /// asked about at every asking, not taken for placeholders again until a
+    /// mapping or a free there tells of them.
+    told: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -3199,9 +3260,10 @@ fn protect_write() -> std::sync::RwLockWriteGuard<'static, ()> {
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
     soft: Blocks::new(),
-    clean: Blocks::new(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::mirrored(&HELD_BITS),
+    told: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -3476,6 +3538,20 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
     let ask = *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
     let rest = rest();
     let _gate = protect_read();
+    // Fast lock-free check: an unsettled fault is cleared from `clean` (and
+    // its mirror) before `OPENING` is cleared, unlocked faults set `BESIDE`
+    // before opening the block, and in-flight protection sets `PROTECTING`.
+    if !ask
+        && guards_lockfree()
+        && !unsettled(first, last)
+        && !PROTECTING.any(first, last)
+        && CLEAN_BITS.all(first, last)
+        && !BESIDE.any(first, last)
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some((Vec::new(), false));
+    }
     let mut g = if !ask && PROTECTED.any(first, first + 1) {
         install();
         guards_timed()
@@ -3502,13 +3578,16 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
     let mut unsure: Vec<usize> = Vec::new();
     g.absent.diff_into(&g.held, first, last, &mut unsure);
     let mut came: Vec<(usize, bool)> = Vec::new();
+    let mut placeholders: Vec<usize> = Vec::new();
     if !unsure.is_empty() || !crate::asked_for!("VICTORY_KEEP_GUARD_LOCK") {
         drop(g);
         let mut uncommitted_until = first;
+        let mut in_placeholder = false;
         for block in unsure {
-            // One question for the blocks of a region.
+            // One question for the blocks of a region (two for a hole).
             if block >= uncommitted_until {
                 uncommitted_until = uncommitted_end(block);
+                in_placeholder = block < uncommitted_until && known_holes() && placeholder(block);
                 #[cfg(feature = "diagnostics")]
                 tally(9, 1);
             }
@@ -3516,6 +3595,8 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
                 // The hole may have been given up, and its address be the
                 // title's heap's, or code's, now: not ours to guard.
                 came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            } else if in_placeholder {
+                placeholders.push(block);
             }
         }
         g = guards_timed();
@@ -3526,8 +3607,24 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
+        g.told.remove(block);
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
+        }
+    }
+    // Promote absent placeholder holes back to known so future queries can
+    // answer via the published bit unless `title_memory_allocated` marked them told.
+    let mut holes_promoted = false;
+    for &block in &placeholders {
+        if g.absent.contains(block) && !g.told.contains(block) {
+            g.held.insert(block);
+            holes_promoted = true;
+            if light() && !unsettled(block, block + 1) && !PROTECTING.any(block, block + 1) {
+                PUBLISHED.set(block);
+                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) || PROTECTING.any(block, block + 1) {
+                    PUBLISHED.clear(block);
+                }
+            }
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -3560,7 +3657,7 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
             }
         }
     }
-    let mut any_publishable = false;
+    let mut any_publishable = holes_promoted;
     let mut to_protect: Vec<(usize, usize)> = Vec::new();
     let mut to_cover: Vec<usize> = Vec::new();
     let mut run: Option<(usize, usize)> = None;
@@ -3717,6 +3814,9 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
                     }
                     if clean != 0 {
                         clean_piece[word_idx] |= clean;
+                        if let Some(bits) = guards.clean.1 {
+                            bits.set_word(piece_idx * Blocks::WORDS + word_idx, clean);
+                        }
                     }
                 }
             }
@@ -4016,6 +4116,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    if guards_lockfree()
+        && !unsettled(first, last)
+        && !PROTECTING.any(first, last)
+        && CLEAN_BITS.all(first, last)
+        && !BESIDE.any(first, last)
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
     let (g, written) = guard_locked(guards_timed(), first, last);
     drop(g);
     Some(written)
@@ -4064,13 +4174,16 @@ fn guard_locked(
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
+    let mut placeholders: Vec<usize> = Vec::new();
     if !unsure.is_empty() {
         drop(g);
         let mut uncommitted_until = first;
+        let mut in_placeholder = false;
         for block in unsure {
-            // One question for the blocks of a region.
+            // One question for the blocks of a region (two for a hole).
             if block >= uncommitted_until {
                 uncommitted_until = uncommitted_end(block);
+                in_placeholder = block < uncommitted_until && known_holes() && placeholder(block);
                 #[cfg(feature = "diagnostics")]
                 tally(9, 1);
             }
@@ -4078,6 +4191,8 @@ fn guard_locked(
                 // The hole may have been given up, and its address be the
                 // title's heap's, or code's, now: not ours to guard.
                 came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            } else if in_placeholder {
+                placeholders.push(block);
             }
         }
         g = guards_timed();
@@ -4092,8 +4207,20 @@ fn guard_locked(
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
+        g.told.remove(block);
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
+        }
+    }
+    for &block in &placeholders {
+        if g.absent.contains(block) && !g.told.contains(block) {
+            g.held.insert(block);
+            if light() && !unsettled(block, block + 1) && !PROTECTING.any(block, block + 1) {
+                PUBLISHED.set(block);
+                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) || PROTECTING.any(block, block + 1) {
+                    PUBLISHED.clear(block);
+                }
+            }
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -4341,6 +4468,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            PUBLISHED.clear(block);
         }
     }
     all
@@ -4646,6 +4774,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
                 g.absent.remove(block);
+                g.told.remove(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
                 }
@@ -5199,6 +5328,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
+        g.told.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -5251,6 +5381,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
+        g.told.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -8321,6 +8452,102 @@ mod ask_holds {
 
         // 6. Times out once `longest_us` elapses while still opening.
         assert_eq!(wait_open_done_with(1, 500, || true, || false), OpenWait::TimedOut);
+    }
+
+    #[test]
+    fn guards_lockfree_defaults_on_and_honors_zero_opt_out() {
+        use std::ffi::OsStr;
+        assert!(super::parse_guards_lockfree(None));
+        assert!(super::parse_guards_lockfree(Some(OsStr::new("1"))));
+        assert!(super::parse_guards_lockfree(Some(OsStr::new(""))));
+        assert!(!super::parse_guards_lockfree(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn mirrored_blocks_stay_in_sync_across_insert_remove_and_ranges() {
+        static MIRROR: super::Bits = super::Bits::new();
+        let mut blocks = super::Blocks::mirrored(&MIRROR);
+        assert!(!MIRROR.any(0, 200));
+
+        assert!(blocks.insert(5));
+        assert!(!blocks.insert(5));
+        assert!(MIRROR.all(5, 6));
+
+        blocks.insert_all(62..68);
+        assert!(MIRROR.all(62, 68));
+        assert!(!MIRROR.any(68, 75));
+
+        assert!(blocks.remove(64));
+        assert!(!blocks.remove(64));
+        assert!(MIRROR.all(62, 64));
+        assert!(!MIRROR.any(64, 65));
+        assert!(MIRROR.all(65, 68));
+
+        let remaining: Vec<usize> = blocks.range(0..100).collect();
+        assert_eq!(remaining, vec![5, 62, 63, 65, 66, 67]);
+    }
+
+    #[test]
+    fn a_hole_noted_absent_in_a_race_is_known_at_the_next_asking() {
+        use super::{PAGE, writes};
+        use windows_sys::Win32::System::Memory::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _one = crate::watch::one_view_test();
+        const BLOCKS: usize = 4;
+        // SAFETY (all): a placeholder and a section of our own, which stay.
+        let (at, section) = unsafe {
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
+            (at, section)
+        };
+        // SAFETY: `at + PAGE` is inside the placeholder allocation made above.
+        unsafe {
+            VirtualFree((at + PAGE) as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                (at + PAGE) as *const _,
+                PAGE as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, at + PAGE);
+            super::title_memory_remapped(at + PAGE, PAGE);
+        }
+        let end = at + BLOCKS * PAGE;
+        let (hole, told) = (at / PAGE + 3, at / PAGE + 2);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "its holes known at the first asking");
+        {
+            let mut g = super::guards();
+            for block in [hole, told] {
+                assert!(g.absent.contains(block) && g.held.remove(block));
+                super::PUBLISHED.clear(block);
+            }
+            g.told.insert(told);
+        }
+        assert!(!super::published(at, end));
+        writes(at, end, true).expect("a view");
+        {
+            let g = super::guards();
+            assert!(g.held.contains(hole), "taken for a placeholder");
+            assert!(!g.held.contains(told), "told of memory: asked about as before");
+        }
+        assert!(super::published(at + 3 * PAGE, end), "the hole is answered by its bit");
+        assert!(!super::published(at + 2 * PAGE, at + 3 * PAGE), "the told block is not");
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 }
 

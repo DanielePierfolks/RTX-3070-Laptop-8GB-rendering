@@ -1152,12 +1152,32 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
 static IDLE_RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// `VICTORY_HEAP_SWEEP_SPACED=1`: spaces idle texture reclaim requests to once
+/// per [`HEAP_SWEEP_GAP_MS`] (500 ms) instead of 250 ms when VRAM is full.
+pub(crate) fn heap_sweep_spaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SWEEP_SPACED").is_some_and(|v| v == "1"))
+}
+
+const HEAP_SWEEP_GAP_MS: u64 = 500;
+
+fn sweep_due(next: &AtomicU64, now: u64, gap: u64) -> bool {
+    let at = next.load(Ordering::Relaxed);
+    now >= at && next.compare_exchange(at, now + gap, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 fn idle_reclaim_due(now: u64, last: u64) -> bool {
     now.saturating_sub(last) >= 250
 }
 
 pub(crate) fn request_idle_reclaim() {
     let now = crate::host::now_ms();
+    if heap_sweep_spaced() {
+        if sweep_due(&LAST_IDLE_RECLAIM, now, HEAP_SWEEP_GAP_MS) {
+            IDLE_RECLAIM_REQUESTED.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
     let last = LAST_IDLE_RECLAIM.load(Ordering::Relaxed);
     if idle_reclaim_due(now, last)
         && LAST_IDLE_RECLAIM
@@ -1174,7 +1194,7 @@ pub(crate) fn take_idle_reclaim_request() -> bool {
 
 #[cfg(test)]
 mod idle_reclaim_tests {
-    use super::idle_reclaim_due;
+    use super::{AtomicU64, idle_reclaim_due, sweep_due};
 
     #[test]
     fn idle_reclaim_is_throttled_for_250_ms() {
@@ -1182,6 +1202,18 @@ mod idle_reclaim_tests {
         assert!(idle_reclaim_due(250, 0));
         assert!(idle_reclaim_due(500, 250));
         assert!(!idle_reclaim_due(200, 250));
+    }
+
+    #[test]
+    fn sweeps_once_in_a_gap() {
+        let next = AtomicU64::new(0);
+        assert!(sweep_due(&next, 0, 500));
+        assert!(!sweep_due(&next, 1, 500));
+        assert!(!sweep_due(&next, 499, 500));
+        assert!(sweep_due(&next, 500, 500));
+        assert!(!sweep_due(&next, 900, 500));
+        assert!(sweep_due(&next, 5_000, 500));
+        assert_eq!(next.into_inner(), 5_500);
     }
 }
 

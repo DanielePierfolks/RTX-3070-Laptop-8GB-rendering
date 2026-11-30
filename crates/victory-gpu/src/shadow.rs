@@ -764,6 +764,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 6500 => 768,
         _ => 0,
     }
 }
@@ -789,6 +790,7 @@ fn default_window_card_percent(budget: u64) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
         mb if mb > 12 * 1024 => 89,
+        mb if (6500..8 * 1024).contains(&mb) => 90,
         _ => 80,
     }
 }
@@ -8369,25 +8371,107 @@ impl Shadow {
             skip
         };
         let skip = if skip.is_empty() { skip } else { joined(skip) };
+        if !crate::land::batch_on() {
+            // As before the switch: one piece at a time, its guard opened for
+            // it (`VICTORY_LAND_BATCH=0`).
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            let mut put = 0;
+            for &(lo, hi, now) in pieces {
+                if lo >= hi || hi > self.len as usize {
+                    continue;
+                }
+                parts.clear();
+                if skip.is_empty() {
+                    parts.push((0, hi - lo));
+                } else {
+                    outside_sorted_into(lo, hi, &skip, &mut parts);
+                }
+                // SAFETY: inside the mapping (checked above), in a range
+                // declared and not done with, which no refresh writes; the
+                // title's bytes are kept out by the lock; the caller's.
+                // Where title memory is not mapped the CPU's side keeps what
+                // the card wrote, as before.
+                let merged =
+                    unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                self.walls_merged(hi - lo, merged as usize);
+                if merged > 0 {
+                    self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
+                    self.note_landing(lo, hi);
+                }
+                put += merged;
+            }
+            return put;
+        }
+        // What differs in each piece, first: the pages whose guard must be
+        // open before any of it is written. They are opened a run at a time,
+        // joined where they touch ([`crate::land::runs`]), each run just
+        // before its first piece is written, so the guards' lock is taken
+        // once a run rather than once a piece and no clean page between two
+        // runs is opened.
+        let mut scans: Vec<Option<crate::land::Scan>> = Vec::with_capacity(pieces.len());
+        let mut guards: Vec<(usize, usize)> = Vec::new();
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
+                scans.push(None);
                 continue;
             }
-            let slice: &[(usize, usize)] = if skip.is_empty() {
-                &[(0, hi - lo)]
+            parts.clear();
+            if skip.is_empty() {
+                parts.push((0, hi - lo));
             } else {
                 outside_sorted_into(lo, hi, &skip, &mut parts);
-                &parts
-            };
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
-            // Where title memory is not mapped the CPU's side keeps what
-            // the card wrote, as before.
-            let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), slice, true, notes, self) };
+            let scan = unsafe {
+                crate::land::piece_scan(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, crate::land::beside_on())
+            };
+            if let Some(range) = scan.as_ref().and_then(crate::land::Scan::guard) {
+                guards.push(range);
+            }
+            scans.push(scan);
+        }
+        let runs = crate::land::runs(guards);
+        let mut opened = vec![false; runs.len()];
+        let mut put = 0;
+        for (i, &(lo, hi, now)) in pieces.iter().enumerate() {
+            let Some(scan) = &scans[i] else {
+                continue;
+            };
+            if let Some((from, to)) = scan.guard() {
+                let at = runs.partition_point(|&(_, run_to)| run_to <= from);
+                let inside = at < runs.len() && runs[at].0 <= from;
+                if !inside {
+                    // (A guard is always one of the ranges `runs` was made
+                    // of; opened alone if that ever changes.)
+                    crate::land::open_guard(from, to, notes);
+                } else if !opened[at] {
+                    crate::land::open_guard(runs[at].0, runs[at].1, notes);
+                    opened[at] = true;
+                }
+            }
+            parts.clear();
+            if skip.is_empty() {
+                parts.push((0, hi - lo));
+            } else {
+                outside_sorted_into(lo, hi, &skip, &mut parts);
+            }
+            // SAFETY: as above; the guard of what differs is open.
+            let merged = unsafe {
+                crate::land::piece_put(
+                    self.start as usize + lo,
+                    now as *const u8,
+                    self.data.add(lo),
+                    &parts,
+                    true,
+                    notes,
+                    crate::land::beside_on(),
+                    self,
+                    scan,
+                )
+            };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
@@ -10912,6 +10996,8 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(7250 << 20)), 768);
+        assert_eq!(super::default_window_card_mb(Some(7400 << 20)), 768);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
@@ -10927,7 +11013,8 @@ mod window_tests {
         use super::{default_window_card_percent, window_line};
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(default_window_card_percent(7400 * MIB), 80);
+        assert_eq!(default_window_card_percent(7250 * MIB), 90);
+        assert_eq!(default_window_card_percent(7400 * MIB), 90);
         assert_eq!(default_window_card_percent(11229 * MIB), 80);
         assert_eq!(default_window_card_percent(12 * GIB), 80);
         assert_eq!(default_window_card_percent(15450 * MIB), 89);

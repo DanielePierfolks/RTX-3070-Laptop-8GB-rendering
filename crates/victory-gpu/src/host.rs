@@ -7238,13 +7238,15 @@ impl RelayBack {
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
-            // Pieces in the same block of title memory in one job, in order.
+            // Pieces of one copy in the same block of title memory in one job,
+            // in order; a copy's pieces cut for the landing threads.
             let pieces: Vec<(usize, usize, usize)> =
                 found.iter().enumerate().flat_map(|(i, found)| found.iter().map(move |&(at, n)| (i, at, n))).collect();
             let start = |i: usize| self.work[i].0.span().0 as usize;
             let mut order: Vec<usize> = (0..pieces.len()).collect();
-            order.sort_by_key(|&p| (start(pieces[p].0) + pieces[p].1) / crate::land::BLOCK);
-            let cut: Vec<(usize, usize)> = order.iter().map(|&p| (start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
+            order.sort_by_key(|&p| (pieces[p].0, (start(pieces[p].0) + pieces[p].1) / crate::land::BLOCK));
+            let cut: Vec<(usize, usize, usize)> =
+                order.iter().map(|&p| (pieces[p].0, start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
             let job_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Default::default()).collect();
@@ -8958,7 +8960,8 @@ impl Host {
                     (shadow.clone(), from, from + len, at + (from - lo), *after)
                 })
                 .collect();
-            let titles: Vec<(usize, usize)> = taken.iter().map(|(s, lo, hi, _, _)| (s.span().0 as usize + lo, hi - lo)).collect();
+            let titles: Vec<(usize, usize, usize)> =
+                taken.iter().map(|(s, lo, hi, _, _)| (s.id() as usize, s.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
@@ -9287,27 +9290,55 @@ impl Host {
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
-            let titles: Vec<(usize, usize)> =
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
-            let jobs = land::jobs(&titles);
+            // A copy's pieces together, in address order, so `land_card` asks
+            // its locks once for them and opens their guards at once; the
+            // jobs still fill the landing threads (`land::jobs`).
+            let mut order: Vec<usize> = (0..pieces.len()).collect();
+            order.sort_by_key(|&i| {
+                let (shadow, lo, _, _) = &pieces[i];
+                (shadow.id() as usize, (shadow.span().0 as usize + lo) / land::BLOCK)
+            });
+            let cut: Vec<(usize, usize, usize)> = order
+                .iter()
+                .map(|&i| {
+                    let (shadow, lo, hi, _) = &pieces[i];
+                    (shadow.id() as usize, shadow.span().0 as usize + lo, hi - lo)
+                })
+                .collect();
+            let jobs = land::jobs(&cut);
             let put = std::sync::atomic::AtomicU64::new(0);
             let job_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
+                let slot = jobs[j].clone();
                 if let Some(check) = &check {
-                    for i in jobs[j].clone() {
+                    for &i in &order[slot.clone()] {
                         // SAFETY: as below.
                         unsafe { check.look(i, data) };
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                // A job holds one copy's pieces with the switch on; with it
+                // off the old cut may hold several, each its own `land_card`.
+                let mut at = slot.start;
+                while at < slot.end {
+                    let copy = cut[at].0;
+                    let mut to = at + 1;
+                    while to < slot.end && cut[to].0 == copy {
+                        to += 1;
+                    }
+                    let addressed: Vec<(usize, usize, usize)> = (at..to)
+                        .map(|k| {
+                            let i = order[k];
+                            let (lo, hi, off) = (pieces[i].1, pieces[i].2, pieces[i].3);
+                            (lo, hi, data + off as usize)
+                        })
+                        .collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    put.fetch_add(unsafe { pieces[order[at]].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    at = to;
                 }
                 *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::CARD_ALL, working);
