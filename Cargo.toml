@@ -85,6 +85,6 @@ inherits = "release"
 
 [profile.release-native]
 inherits = "release"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 opt-level = 3
