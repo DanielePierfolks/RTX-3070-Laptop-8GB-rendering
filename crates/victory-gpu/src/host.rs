@@ -912,6 +912,9 @@ fn sweep() {
         crate::resource::let_go_idle();
         reclaimed_request = true;
     }
+    // Slot eviction chosen off this thread since the last sweep: carried out
+    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -925,6 +928,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // (Every sweep: the send memory in use lately, which its trim keeps.)
+    send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -1020,7 +1025,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(super) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
@@ -1063,8 +1068,8 @@ fn bury_pool() -> Option<&'static BuryPool> {
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
     const MAX_PENDING_BATCHES: usize = 64;
-    uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
+    uav_pool::drain_retired_uavs(finished);
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
@@ -9465,7 +9470,7 @@ impl Host {
         let retire_started = trace.then(Instant::now);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            uav_pool::drain_retired_uavs(last);
+            uav_pool::drain_retired_uavs(last.saturating_sub(bury_lag()));
         }
         let retire_time = retire_started.map(|start| start.elapsed());
         stage.next("landing: the rest");

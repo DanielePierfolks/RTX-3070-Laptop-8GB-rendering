@@ -294,6 +294,13 @@ fn recheck_soon() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
 }
 
+/// Wait frames before re-fingerprinting an uploaded texture: all-zero
+/// placeholders recheck on the very next frame when `VICTORY_RECHECK_SOON` is
+/// active so freshly streamed pixels replace black/empty placeholders promptly.
+fn recheck_wait(empty: bool, default_wait: u64, soon: bool) -> u64 {
+    if empty && soon { 1 } else { default_wait }
+}
+
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
@@ -4876,11 +4883,14 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|(at, len)| {
+                        let (print, empty) = crate::texture::fingerprint_and_empty(at, len);
+                        (at, len, print, empty)
+                    })
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => {
-                        let (wait, looks) = first_look(at, again_in, looks_next);
+                    Some((at, len, print, empty)) => {
+                        let (wait, looks) = first_look(at, recheck_wait(empty, again_in, recheck_soon()), looks_next);
                         Told::Recheck(frame + wait, (at, len), print, looks, frame)
                     }
                     None => Told::Done(again),
@@ -5002,7 +5012,10 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    let (print, empty) = crate::texture::fingerprint_and_empty(at, len);
+                    (at, len, print, empty)
+                })
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
@@ -5019,8 +5032,8 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => {
-                    let (wait, looks) = first_look(at, again_in, looks_next);
+                Some((at, len, print, empty)) => {
+                    let (wait, looks) = first_look(at, recheck_wait(empty, again_in, recheck_soon()), looks_next);
                     Told::Recheck(frame + wait, (at, len), print, looks, frame)
                 }
                 None => Told::Done(again),
@@ -9412,6 +9425,14 @@ mod record_hash_tests {
         assert_eq!(super::resolve_bake_ms(None, false), 1500);
         assert_eq!(super::resolve_bake_ms(Some(250), true), 250);
         assert_eq!(super::resolve_bake_ms(Some(0), false), 0);
+    }
+
+    #[test]
+    fn recheck_wait_schedules_next_frame_only_when_empty_and_soon() {
+        assert_eq!(super::recheck_wait(true, 4, true), 1);
+        assert_eq!(super::recheck_wait(true, 4, false), 4);
+        assert_eq!(super::recheck_wait(false, 4, true), 4);
+        assert_eq!(super::recheck_wait(false, 1, true), 1);
     }
 }
 

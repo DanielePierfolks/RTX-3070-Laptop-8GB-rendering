@@ -278,27 +278,33 @@ pub(crate) fn near(at: usize) -> Option<usize> {
     })
 }
 
-/// Zeroes the 64-byte line at `line` with ordinary stores, for a line [`writable`] refused that
-/// is committed or reserved all the same: write-protected on purpose, as the write-watch guards
-/// over title memory make it (`victory-gpu`'s `watch`), whose vectored handler opens a guarded
-/// block for the title's own stores. The console's `clzero` faults into such a handler as any
-/// store does; here it is an illegal instruction that handler never sees, so refusing the line
-/// left that exception unhandled and ended the run (`0xc000001d` 22 minutes into the opening on
-/// an Intel CPU, the 12-byte loop). These stores fault inside this handler instead, the guard
-/// opens the block and they complete, as [`writable_to`]'s remembered regions already rely on;
-/// a fault nothing resolves ends the run, as the title's own store would. False, with nothing
-/// written, for free memory: the exception stays the title's.
+/// Zeroes the 64-byte line at `line` with ordinary stores when [`writable`]
+/// refused a committed non-image `PAGE_READONLY` page (the exact protection
+/// placed by `victory-gpu::watch` write-watch guards). The ordinary store
+/// triggers an AV that the write-watch VEH opens cleanly instead of leaving
+/// `CLZERO`'s `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) unhandled on Intel CPUs.
+///
+/// Refuses uncommitted (`MEM_RESERVE`), image (`MEM_IMAGE`), guard (`PAGE_GUARD`),
+/// and non-`PAGE_READONLY` pages so we never fault inside the VEH on memory the
+/// write-watch handler does not own.
 ///
 /// # Safety
 /// The title owns the line, as it owns the line of the instruction being emulated.
 unsafe fn zero_through_fault(line: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, VirtualQuery,
+    };
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(line as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    if !found || (m.State != MEM_COMMIT && m.State != MEM_RESERVE) {
+    if !found
+        || m.State != MEM_COMMIT
+        || m.Type == MEM_IMAGE
+        || (m.Protect & PAGE_GUARD) != 0
+        || (m.Protect & 0xff) != PAGE_READONLY
+    {
         return false;
     }
     let words = line as *mut u64;
@@ -1046,6 +1052,35 @@ mod tests {
         let insertq = ConsoleOnly::Insertq { dst: 0, src: 1, reg: true, len: 0, idx: 0 };
         assert!(sse4a_stub(0x1000, 4, insertq, 0x2000).is_none(), "the register form is not replaced");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn zero_through_fault_refuses_reserved_noaccess_guard_and_image_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        unsafe {
+            // 1. Uncommitted (MEM_RESERVE) page must be refused without faulting.
+            let reserved = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert!(reserved != 0);
+            assert!(!zero_through_fault(reserved));
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+
+            // 2. Committed PAGE_NOACCESS and PAGE_GUARD pages must be refused.
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert!(page != 0);
+            assert!(!zero_through_fault(page));
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert!(!zero_through_fault(page));
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+
+            // 3. Static image memory (MEM_IMAGE) must be refused even when read-only.
+            static IMAGE_DATA: [u64; 8] = [0x1122_3344_5566_7788; 8];
+            let aligned = (&raw const IMAGE_DATA as usize) & !63;
+            assert!(!zero_through_fault(aligned));
+        }
     }
 
     /// `clzero` loops more than 2 GiB apart (in two images, say) are each replaced. The room
