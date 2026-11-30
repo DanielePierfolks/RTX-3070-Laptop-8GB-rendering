@@ -471,7 +471,16 @@ pub fn shader_opt() -> u32 {
         return passes & bitcode::opt::ALL;
     }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+        // (`VICTORY_HOIST_LOADS=1`): reads reused across blocks and
+        // loop-invariant SRV/read-only loads hoisted out of loops.
+        if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
+            passes | bitcode::opt::HOIST
+        } else {
+            passes
+        }
+    })
 }
 
 #[cfg(test)]
@@ -721,6 +730,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod water_light_writers;
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -741,8 +751,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
-        water_tile_append::rewrite(&mut native)?;
+    if lower::host_max_wave() == 32 {
+        if c.digest == water_tile_append::CONTAINER_ID {
+            water_tile_append::rewrite(&mut native)?;
+            if water_tile_append::local_plain() {
+                water_tile_append::local_to_plain(&mut native);
+            }
+        }
+        if water_light_writers::on() {
+            water_light_writers::rewrite(&c.digest, &mut native);
+        }
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -2358,14 +2376,14 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(all, 1023, "every pass including WIDE and HOIST");
+        assert_eq!(usual, 447, "every pass except WIDE and HOIST");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("447")), usual);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

@@ -664,6 +664,17 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Whether `self.pairs` counters and exchange slots have been zeroed at entry.
+    pairs_zeroed: bool,
+    /// Guarded regions open now ([`Lower::begin_guarded`]): values made inside one
+    /// do not reach past its end.
+    guard_depth: u32,
+    /// `VICTORY_FAULT_NOTE_ONCE=1`: fault notes of this console block not stored yet.
+    notes_pending: Vec<(V, V)>,
+    /// `VICTORY_BASE_REUSE=1`: address register pair of the upcoming memory lookup, and
+    /// per-base cached page + directory entry in the current console block.
+    reuse_key: Option<(Value, Value)>,
+    reuse_cache: Vec<((Value, Value), V, V, V)>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -785,6 +796,9 @@ pub(super) fn half_meets() -> bool {
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
+/// Sentinel in `Lower::halves` when a 1-D wave64 group derives its thread base
+/// from `waveReadLaneFirst(flat)` without allocating an LDS counter.
+const NO_COUNTER: u32 = u32::MAX;
 
 /// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1086,6 +1100,31 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Tests' overrides for [`fault_note_once`] and [`base_reuse`].
+    pub(super) static TEST_FAULT_NOTE_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BASE_REUSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_FAULT_NOTE_ONCE=1`: hold top-level page-fault notes to the end of
+/// the console block so consecutive loads can issue together before noting.
+pub fn fault_note_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAULT_NOTE_ONCE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_NOTE_ONCE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BASE_REUSE=1`: reuse the previous directory entry in the same console
+/// block when an unshared global/atomic access uses the same base VGPR pair and page.
+pub fn base_reuse() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BASE_REUSE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BASE_REUSE").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1563,10 +1602,16 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            let one_d = cs.threads[1] == 1 && cs.threads[2] == 1;
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // console threads go to host waves in the order the waves take them (`wave_base`);
+                // 1-D groups already map wave k to flat ids 32*k..32*k+31 without a counter.
+                if one_d {
+                    halves = Some(NO_COUNTER);
+                } else {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each,
                     // then the dwords of [pair]'s area
@@ -1574,16 +1619,8 @@ impl<'a> Lower<'a> {
                     pair_waves = group / 64;
                     s.lds_dwords += (9 + pair::AREA_DWORDS) * pair_waves;
                 }
-            } else if console_lanes
-                && group > wave
-                && ticket_on()
-                && (s.lds_dwords < HOST_LDS_DWORDS || cs.threads[1] * cs.threads[2] != 1)
-            {
-                // the flat id rounded down is not a host wave's base on every host (#1243: NVIDIA
-                // fills 2-D groups from 16 x 2 tiles). A group in one dimension whose LDS has no
-                // dword left for the counter (`CS_CollectTriangles_Meshlets` folded: 8,192 of its
-                // own) does without: its host waves hold 32-aligned runs of flat ids. A 2-D one
-                // takes it and is refused past the host's 32 KiB (`run`).
+            } else if console_lanes && group > wave && ticket_on() && !one_d {
+                // the flat id rounded down is not a host wave's base on every 2-D/3-D host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -1915,6 +1952,11 @@ impl<'a> Lower<'a> {
             group_sync_blocks: Vec::new(),
             partial_active: None,
             cube_arrays: cube_arrays(p, x.res),
+            pairs_zeroed: false,
+            guard_depth: 0,
+            notes_pending: Vec::new(),
+            reuse_key: None,
+            reuse_cache: Vec::new(),
         }
     }
 
@@ -2539,7 +2581,7 @@ impl<'a> Lower<'a> {
                 self.s.lds_dwords,
                 self.s.lds_dwords.saturating_sub(own),
                 self.exchange.as_ref().map(|e| e.0),
-                self.halves.or(self.ticket),
+                self.halves.filter(|&h| h != NO_COUNTER).or(self.ticket),
                 self.pairs,
             );
         }
@@ -2713,6 +2755,7 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
+            self.block_done();
             if self.uav_before_exit.get(b).copied().unwrap_or(false) {
                 self.uav_sync();
             }
@@ -3436,7 +3479,7 @@ impl<'a> Lower<'a> {
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         let page = self.memory_page(lo, hi);
-        let (slot, start, there) = self.memory_entry(page, guard, store);
+        let (slot, start, there) = self.memory_entry(page, guard, store, true);
         self.page_there = Some(there);
         self.memory_view(slot, start, lo)
     }
@@ -3463,21 +3506,16 @@ impl<'a> Lower<'a> {
         page
     }
 
-    /// The look in the directory for `page` ([`Lower::memory_page`]): the heap
-    /// slot of the view of the copy that holds it (the null view's without a
-    /// copy, and with `store` for a page that is not to be written), the
-    /// page's first byte in that view, and whether there is a copy. Leaves
-    /// the number of a page without one for the host, for lanes that run
-    /// (`guard`). Goes on in another block.
-    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+    /// The directory's entry of `page` (clamped): the copy's number (with its
+    /// flags) and the byte its page starts at in the copy.
+    fn directory_entry(&mut self, page: V) -> (V, V) {
+        use super::shader::SLOT_MEMORY;
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let k3 = k(self, 3);
+        let k3 = self.s.m.i32(3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i32(4));
         let entry = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -3487,17 +3525,14 @@ impl<'a> Lower<'a> {
             &[directory, at, iu, both, align],
         );
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
-        let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
-        let copy = self.s.m.bin(c, Bin::And, number, mask);
-        // A page without a copy: its number, at a place by the number. In a
-        // branch: the notes lie in the PC's memory, and a store there with
-        // every node of every ray would be most of what a trace does.
-        let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
-        if let Some(g) = guard {
-            missing = self.s.m.bin(c, Bin::And, missing, g);
-        }
+        (self.as_int(copy), self.as_int(start))
+    }
+
+    /// Notes a missing `page` in [`SLOT_FAULTS`] for lanes where `missing` holds.
+    fn fault_note(&mut self, missing: V, page: V) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let places = k(self, MEMORY_FAULTS - 1);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
@@ -3507,8 +3542,12 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
+        let (iu, align, void, mask) = (
+            self.s.m.undef(i32t),
+            k(self, 4),
+            self.s.t.void,
+            self.s.m.i8(1),
+        );
         self.s.op(
             c,
             "rawBufferStore.i32",
@@ -3518,6 +3557,63 @@ impl<'a> Lower<'a> {
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
         self.end_guarded(noting, &[]);
+    }
+
+    /// Flushes deferred block-end fault notes (`VICTORY_FAULT_NOTE_ONCE`) and
+    /// clears block-local directory entry reuse state (`VICTORY_BASE_REUSE`).
+    fn block_done(&mut self) {
+        for (missing, page) in std::mem::take(&mut self.notes_pending) {
+            self.fault_note(missing, page);
+        }
+        self.reuse_cache.clear();
+        self.reuse_key = None;
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]): the heap
+    /// slot of the view of the copy that holds it (the null view's without a
+    /// copy, and with `store` for a page that is not to be written), the
+    /// page's first byte in that view, and whether there is a copy. Leaves
+    /// the number of a page without one for the host, for lanes that run
+    /// (`guard`). Goes on in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool, top: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_READ_ONLY, USER_MEMORY_BASE};
+        let top = top && self.guard_depth == 0;
+        let key = self.reuse_key.take().filter(|_| top && base_reuse());
+        let cached = key.and_then(|k| self.reuse_cache.iter().rev().find(|e| e.0 == k).copied());
+        let (number, start) = match cached {
+            Some((_, was_page, was_number, was_start)) => {
+                let c = self.cur;
+                let other = self.s.m.cmp(c, pred::NE, page, was_page);
+                let gate = self.begin_guarded(Some(other));
+                let (number, start) = self.directory_entry(page);
+                let joined = self.end_guarded(gate, &[(number, was_number), (start, was_start)]);
+                (joined[0], joined[1])
+            }
+            None => self.directory_entry(page),
+        };
+        if let Some(key) = key {
+            self.reuse_cache.retain(|e| e.0 != key);
+            if self.reuse_cache.len() >= 16 {
+                self.reuse_cache.remove(0);
+            }
+            self.reuse_cache.push((key, page, number, start));
+        }
+        let c = self.cur;
+        let mask = self.s.m.i32(!MEMORY_READ_ONLY);
+        let copy = self.s.m.bin(c, Bin::And, number, mask);
+        // A page without a copy: its number, at a place by the number. In a
+        // branch: the notes lie in the PC's memory, and a store there with
+        // every node of every ray would be most of what a trace does.
+        let zero = self.s.m.i32(0);
+        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        if let Some(g) = guard {
+            missing = self.s.m.bin(c, Bin::And, missing, g);
+        }
+        if fault_note_once() && top {
+            self.notes_pending.push((missing, page));
+        } else {
+            self.fault_note(missing, page);
+        }
         let c = self.cur;
         let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
@@ -3583,7 +3679,7 @@ impl<'a> Lower<'a> {
         }
         let page = self.memory_page(lo, hi);
         let (slot, start, there) = match self.look_before(base) {
-            None => self.memory_entry(page, guard, false),
+            None => self.memory_entry(page, guard, false, true),
             Some(earlier) => {
                 let look = self.looks[earlier];
                 let head = self.cur;
@@ -3592,7 +3688,7 @@ impl<'a> Lower<'a> {
                 let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(head, Term::CondBr(near, join, far));
                 self.cur = far;
-                let (slot, start, there) = self.memory_entry(page, guard, false);
+                let (slot, start, there) = self.memory_entry(page, guard, false, false);
                 let far_end = self.cur;
                 self.s.m.terminate(far_end, Term::Br(join));
                 self.cur = join;
@@ -3654,7 +3750,7 @@ impl<'a> Lower<'a> {
     fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
         let page = self.memory_page(lo, hi);
         let Some(earlier) = self.look_before(base) else {
-            let (slot, start, there) = self.memory_entry(page, guard, false);
+            let (slot, start, there) = self.memory_entry(page, guard, false, true);
             self.page_there = Some(there);
             let (view, byte) = self.memory_view(slot, start, lo);
             self.looks.push(Look {
@@ -3693,7 +3789,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(short, Term::Br(join));
         // Another page: a look of its own.
         self.cur = far;
-        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let (slot, start, there) = self.memory_entry(page, guard, false, false);
         let (view, byte) = self.memory_view(slot, start, lo);
         let far_words = self.memory_words(view, byte, n);
         let far_end = self.cur;
@@ -3866,6 +3962,10 @@ impl<'a> Lower<'a> {
         };
         let base = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
+        let base_regs = match (inst.read(Reg::V(areg)), inst.read(Reg::V(areg + 1))) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        };
         let guard = self.effect_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -3890,6 +3990,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            self.reuse_key = base_regs;
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -3912,6 +4013,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            self.reuse_key = base_regs;
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
@@ -3939,6 +4041,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
+        self.reuse_key = base_regs;
         let (h, byte) = self.memory(lo, hi, guard, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
@@ -4738,8 +4841,34 @@ impl<'a> Lower<'a> {
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
+    /// Zeroes pair-meeting LDS counters and exchange slots once at entry if active.
+    fn ensure_pairs_zeroed(&mut self) -> bool {
+        if self.pairs_zeroed {
+            return false;
+        }
+        self.pairs_zeroed = true;
+        let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) else {
+            return false;
+        };
+        let e = self.s.entry;
+        let lds = self.s.lds();
+        let zero = self.s.m.i32(0);
+        let i32t = self.s.t.i32;
+        let waves = cs.threads.iter().product::<u32>() / 64;
+        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let last = self.s.m.i32(waves - 1);
+        let past = self.s.m.cmp(e, pred::IUGT, flat, last);
+        let n = self.s.m.select(e, past, last, flat);
+        let first = self.s.m.i32(first);
+        let at = self.s.m.bin(e, Bin::Add, first, n);
+        let ptr = self.s.m.element(e, lds, at);
+        self.s.m.store(e, ptr, zero);
+        self.pair_zero(e);
+        true
+    }
+
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves.or(self.ticket)?;
+        let slot = self.halves.filter(|&s| s != NO_COUNTER).or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -4751,21 +4880,7 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);
-        if let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) {
-            // the console waves' meeting counters too: thread n zeroes counter n (the last one
-            // past them)
-            let waves = cs.threads.iter().product::<u32>() / 64;
-            let i32t = self.s.t.i32;
-            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-            let last = self.s.m.i32(waves - 1);
-            let past = self.s.m.cmp(e, pred::IUGT, flat, last);
-            let n = self.s.m.select(e, past, last, flat);
-            let first = self.s.m.i32(first);
-            let at = self.s.m.bin(e, Bin::Add, first, n);
-            let ptr = self.s.m.element(e, lds, at);
-            self.s.m.store(e, ptr, zero);
-            self.pair_zero(e);
-        }
+        self.ensure_pairs_zeroed();
         self.group_sync(e);
         let one = self.s.m.i32(1);
         let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
@@ -4801,12 +4916,16 @@ impl<'a> Lower<'a> {
             let rank = self.wave_rank.expect("made with the base");
             return self.s.m.bin(e, Bin::Add, base, rank);
         }
+        if self.ensure_pairs_zeroed() {
+            self.group_sync(e);
+        }
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
         let base = self.s.m.bin(e, Bin::And, first, mask);
+        self.s.flags |= flags::WAVE_OPS;
         self.s.m.bin(e, Bin::Add, base, lane)
     }
 
@@ -5646,6 +5765,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
+        self.guard_depth += 1;
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -5658,6 +5778,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.guard_depth -= 1;
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;

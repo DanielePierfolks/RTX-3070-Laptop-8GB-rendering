@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 48] = [
+const KEYED: [&str; 52] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -113,6 +113,10 @@ const KEYED: [&str; 48] = [
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_VMEM_ALIGN4",
+    "VICTORY_WATER_ALL_WRITE",
+    "VICTORY_WATER_LOCAL_PLAIN",
+    "VICTORY_BASE_REUSE",
+    "VICTORY_FAULT_NOTE_ONCE",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1083,6 +1087,8 @@ mod tests {
             "VICTORY_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "VICTORY_HW_RT_LIFT",
+            // Keyed via shader_opt() bitmask in translation_fingerprint().
+            "VICTORY_HOIST_LOADS",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
