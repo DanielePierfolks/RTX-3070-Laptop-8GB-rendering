@@ -19,7 +19,10 @@
     Profiles:
       - Native1080p     (default): Series S, Native 1080p, DLSS OFF, FrameGen OFF, VRS OFF (crispest).
       - Native1080pFast          : Series S, Native 1080p, DLSS OFF, FrameGen OFF, VRS Soft (+0.5-0.8 FPS).
-      - SmoothFG2X               : Series S, DLSS Balanced + DLSS-G 2X (sm86) for smooth 35-42+ FPS story play.
+      - SmoothFG2X               : Series S, DLSS Balanced + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
+      - QualityFG2X              : Series S, DLSS Quality (720p native) + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
+      - Performance              : Series S, DLSS Performance + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
+      - FG3X                     : Series S, DLSS Balanced + FrameGen 3X Request (Ampere outputs 2X), Room=88%.
       - SafeB6                   : Verified one-click rollback to V15-B6 CLEAN (release-v15b6 + cache-v15b6).
 
     Strict Guarantees:
@@ -27,7 +30,7 @@
       - All runtime logs, caches, saves, and temp files stay under A:\GTA TOOL\VIctory-runtime.
 #>
 param(
-    [ValidateSet('Native1080p', 'Native1080pFast', 'SmoothFG2X', 'SafeB6')]
+    [ValidateSet('Native1080p', 'Native1080pFast', 'SmoothFG2X', 'QualityFG2X', 'Performance', 'FG3X', 'SafeB6')]
     [string]$Profile = 'Native1080p',
     [switch]$Benchmark,
     [ValidateRange(30, 1800)]
@@ -83,10 +86,13 @@ $keepFreeMb = '192'
 $faceHeadroomMb = '128'
 
 switch ($Profile) {
-    'Native1080p'     { $useDlss = $false; $dlssMode = 'off';      $fgX = 0; $vrsMode = 'off';  $roomPercent = '96'; $softMb = '4200'; $keepFreeMb = '192'; $faceHeadroomMb = '128' }
-    'Native1080pFast' { $useDlss = $false; $dlssMode = 'off';      $fgX = 0; $vrsMode = 'soft'; $roomPercent = '96'; $softMb = '4200'; $keepFreeMb = '192'; $faceHeadroomMb = '128' }
-    'SmoothFG2X'      { $useDlss = $true;  $dlssMode = 'balanced'; $fgX = 2; $vrsMode = 'off';  $roomPercent = '88'; $softMb = '3600'; $keepFreeMb = '256'; $faceHeadroomMb = '128' }
-    'SafeB6'          { $useDlss = $false; $dlssMode = 'off';      $fgX = 0; $vrsMode = 'off';  $roomPercent = '92'; $softMb = '3800'; $keepFreeMb = '256'; $faceHeadroomMb = '384' }
+    'Native1080p'     { $useDlss = $false; $dlssMode = 'off';         $fgX = 0; $vrsMode = 'off';  $roomPercent = '96'; $softMb = '4200'; $keepFreeMb = '192'; $faceHeadroomMb = '128' }
+    'Native1080pFast' { $useDlss = $false; $dlssMode = 'off';         $fgX = 0; $vrsMode = 'soft'; $roomPercent = '96'; $softMb = '4200'; $keepFreeMb = '192'; $faceHeadroomMb = '128' }
+    'SmoothFG2X'      { $useDlss = $true;  $dlssMode = 'balanced';    $fgX = 2; $vrsMode = 'off';  $roomPercent = '88'; $softMb = '3600'; $keepFreeMb = '256'; $faceHeadroomMb = '128' }
+    'QualityFG2X'     { $useDlss = $true;  $dlssMode = 'quality';     $fgX = 2; $vrsMode = 'off';  $roomPercent = '88'; $softMb = '3600'; $keepFreeMb = '256'; $faceHeadroomMb = '128' }
+    'Performance'     { $useDlss = $true;  $dlssMode = 'performance'; $fgX = 2; $vrsMode = 'off';  $roomPercent = '88'; $softMb = '3600'; $keepFreeMb = '256'; $faceHeadroomMb = '128' }
+    'FG3X'            { $useDlss = $true;  $dlssMode = 'balanced';    $fgX = 3; $vrsMode = 'off';  $roomPercent = '88'; $softMb = '3600'; $keepFreeMb = '256'; $faceHeadroomMb = '128' }
+    'SafeB6'          { $useDlss = $false; $dlssMode = 'off';         $fgX = 0; $vrsMode = 'off';  $roomPercent = '92'; $softMb = '3800'; $keepFreeMb = '256'; $faceHeadroomMb = '384' }
 }
 
 $environment = [ordered]@{

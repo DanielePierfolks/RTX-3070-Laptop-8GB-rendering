@@ -25,7 +25,7 @@ Every version below has isolated binaries (`release-v*` / `diag`), isolated shad
 | **V15-B6** | `rtx3070-v15b6` / `v15b6-rtx3070` | `88d769c17` | `VIctory-runtime\release-v15b6\victory.exe` (`sha256: 34CEB2D533C3CA06`) | `VIctory-runtime\sprint9\builds\V15B6-diag\victory.exe` (`sha256: 2B5F29FC202C4793`) | `cache-v15b6` | `Play-GTA6-V15-SafeB6.cmd` / `sprint9\tmp\v15b6_clean.json` |
 | **V15-B7** *(superseded)* | `rtx3070-v15b7` / `v15b7-rtx3070` | `8c18b4986` | `VIctory-runtime\release-v15b7\victory.exe` | `VIctory-runtime\sprint9\builds\V15B7-diag\victory.exe` | `cache-v15b7` | `sprint9\tmp\v15b7_clean.json` *(reverted visual regressions in V15-B7b)* |
 | **V15-B7b** | `rtx3070-v15b7` / `v15b7b-rtx3070` | `f96232fce` | `VIctory-runtime\release-v15b7b\victory.exe` (`sha256: 7CF164013A824350`) | `VIctory-runtime\sprint9\builds\V15B7b-diag\victory.exe` (`sha256: D2AB9DCAC6EC4CFE`) | `cache-v15b7b` | `sprint9\tmp\v15b7b_clean.json` |
-| **V15-B8 FINAL2** *(Recommended)* | `rtx3070-v15b8` / `v15b8-rtx3070` | `a960a0e0b` | `VIctory-runtime\release-v15b8\victory.exe` (`sha256: 1BA830819969A92E`) | `VIctory-runtime\sprint9\builds\V15B8-diag\victory.exe` (`sha256: F3F04510F9704BAE`) | `cache-v15b8-final` | `Play-GTA6-V15.cmd` / `Play-GTA6-V15-FG2X.cmd` / `Play-GTA6-V15.ps1` |
+| **V15-B8 FINAL2 (ZH)** *(Recommended)* | `main` / `rtx3070-v15b8` / `v15b8-final2-zh-rtx3070` | `rtx3070-v15b8` | `VIctory-runtime\release-v15b8\victory.exe` (`sha256: 4DEEFF6B2AE38B38`, prior EN `1BA830819969A92E`) | `VIctory-runtime\sprint9\builds\V15B8-diag\victory.exe` (`sha256: F3F04510F9704BAE`) | `cache-v15b8-final` | `Play-GTA6-V15.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd` / `-SafeB6.cmd` |
 
 All binaries above were verified for read-only `.rdata` `D3D12SDKVersion == 618` (Windows 10 Agility SDK 1.618.3 requirement) and `--help` deadlock-free exit (`code=0`).
 
@@ -179,12 +179,17 @@ Settings held constant across all 5 builds: `series-s`, `DLSS Balanced`, **Nativ
         - `card_least_by_length` on `<= 9 GiB` GPUs paired with default `VICTORY_CARD_BUFFERS_MIN_KB=64` evicted `3,226` hot `< 64 KiB` buffers into PCIe RAM (`+7.3 ms` GPU) -> set **`VICTORY_CARD_BUFFERS_MIN_KB=1`** to restore all `3,316` buffers (`1,460 MB`) in GDDR6 VRAM while preserving `card_reserve`.
         - Raising **`VICTORY_TEXTURE_ROOM_PERCENT=96`**, **`VICTORY_FACE_HEADROOM_MB=128`**, **`VICTORY_TEXTURE_SOFT_MB=4200`**, **`VICTORY_SECTION_MB=0`**, and **`VICTORY_VRS=off`** added `+592 MB` of world-load texture room (`no_room` dropped `-75%` to `4..5`, `held back for room=0`), cured Cut #1 frame-1 streaming lag, eliminated VRS blockiness (`0/45` dropouts, `0/45` spikes/VRS/black-NPCs), and delivered our cleanest & fastest Native 1080p build (`0349`: `20.0–21.7 FPS`, `mean 20.9`, `min 13.9`; `2145`: `16.8–17.8 FPS`, `VRS=soft` up to `18.2 FPS`).
 
+      - **F1 Menu Simplified Chinese Localization (`v15b8-final2-zh-rtx3070`)**:
+        - Added native Windows GDI `Microsoft YaHei UI` renderer (`paint_gdi()` in `crates/victory-gpu/src/host/menu.rs`) supporting UTF-8 CJK text, tab-aligned column 30 `< 值 >` layout, crisp geometric selection triangle, antialiased SDR grayscale & HDR threshold output, and ASCII fast-path fallback for the closed-menu `FPS:` overlay.
+        - Localized all 45 settings, value labels, 3-line help descriptions, actions, save import/export screens, 21 key-binding labels, and runtime status notes (`29/29` `host::menu::tests` passing including `painted_renders_chinese_with_gdi`; `release-v15b8\victory.exe` `SHA256: 4DEEFF6B2AE38B3865AA58E70D24D85DC8D3C2131EBF810B6F753DCEEE49CE95`, `.rdata D3D12SDKVersion=618`, `--help` exit `0`).
+        - Added full V15 FrameGen one-click `.cmd` suite: `Play-GTA6-V15-QualityFG2X.cmd`, `Play-GTA6-V15-FG2X.cmd`, `Play-GTA6-V15-Performance.cmd`, `Play-GTA6-V15-FG3X.cmd` alongside `Play-GTA6-V15.cmd` (`Native1080p`) and `Play-GTA6-V15-SafeB6.cmd`.
+
 ---
 
 ## 4. Quick Rollback Commands
 
 - **Launch any preserved version directly**:
-  - **Recommended V15-B8 FINAL2 (Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V15.cmd` (or `Play-GTA6-V15-FG2X.cmd` for DLSS Balanced + DLSS-G 2X 35–42+ FPS story play; `Play-GTA6-V15.ps1 -Profile Native1080pFast` for `VRS=soft`)
+  - **Recommended V15-B8 FINAL2 (Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V15.cmd` (or `Play-GTA6-V15-QualityFG2X.cmd` / `Play-GTA6-V15-FG2X.cmd` / `Play-GTA6-V15-Performance.cmd` / `Play-GTA6-V15-FG3X.cmd` for DLSS + FrameGen story play; `Play-GTA6-V15.ps1 -Profile Native1080pFast` for `VRS=soft`)
   - **Rollback to V15-B6 CLEAN**: `A:\GTA TOOL\Play-GTA6-V15-SafeB6.cmd` (`release-v15b6\victory.exe` + `cache-v15b6`)
   - **V15-B7b CLEAN**: `A:\GTA TOOL\VIctory-runtime\release-v15b7b\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b7b_clean.json` (`cache-v15b7b`)
   - **V15-B5 (`FIX1`)**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b5\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b5_fix_rt_tex.json` (`cache-v15b5`, DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)

@@ -58,9 +58,9 @@ const LINES: u32 = ROWS as u32 + 9;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [
-    "MAKES EVERY SHADER AHEAD, THEN STARTS THE GAME AGAIN.",
-    "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
-    "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
+    "提前编译全部着色器，随后自动重启游戏。",
+    "耗时较长，具体取决于当前电脑硬件性能。",
+    "后续更新版本后可能需要重新执行一次预加载。",
 ];
 /// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
 /// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
@@ -69,12 +69,12 @@ const CLEAR: usize = 1;
 // test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
 // install); the next start, or a preload, has them (#629).
 const ABOUT_CLEAR: [&str; 3] = [
-    "DELETES THE SHADERS AND PIPELINES MADE SO FAR AND RESTARTS.",
-    "THE FIRST START AFTER IT MAY MISS PARTS OF THE PICTURE:",
-    "START ONCE MORE, OR PRELOAD SHADERS. SAVES ARE KEPT.",
+    "删除已生成的着色器与管线缓存并重启游戏。",
+    "清理后首次启动可能缺失部分画面，属正常现象。",
+    "再次重启或执行预加载即可恢复，不会删除存档。",
 ];
 /// The note after the first Enter on it: the second one does it.
-const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
+const CONFIRM_CLEAR: &str = "再次按回车确认：保存、关闭游戏并清除着色器缓存";
 /// The line that sets every setting back to the play defaults.
 const RESET: usize = 2;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
@@ -82,37 +82,69 @@ const RESET: usize = 2;
 const EXPORT: usize = 3;
 const IMPORT: usize = 4;
 const ABOUT_EXPORT: [&str; 3] = [
-    "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
-    "YOUR SAVE STAYS AS IT IS. GAME SETTINGS ARE LEFT OUT.",
+    "将当前存档打包为 ZIP 保存至游戏目录的 SAVES 文件夹。",
+    "可直接分享该 ZIP 文件给他人使用。",
+    "原存档保持不变，不会包含游戏设置文件。",
 ];
 const ABOUT_IMPORT: [&str; 3] = [
-    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
-    "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
+    "将存档 ZIP 放入游戏目录的 SAVES 文件夹中，",
+    "然后在此按回车并从列表中选择导入。",
+    "导入后会保留您当前的游戏设置。",
 ];
 /// The list IMPORT SAVE opens: the saves in `Saves`, then a line back to the settings.
-const PICK_TITLE: &str = "IMPORT SAVE                       ESC GOES BACK";
-const PICK_HELP: &str = "UP/DOWN PICK  ENTER TWICE IMPORTS IT";
-const PICK_NONE: &str = "  NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER";
-const PICK_BACK: &str = "BACK TO THE SETTINGS";
+const PICK_TITLE: &str = "导入存档                          按 ESC 返回";
+const PICK_HELP: &str = "上下键选择  连续按两次回车导入该存档";
+const PICK_NONE: &str = "  暂无可用存档：请先将存档 ZIP 放入 SAVES 目录";
+const PICK_BACK: &str = "返回设置菜单";
 const ABOUT_PICK: [&str; 3] = [
-    "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST.",
-    "ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED.",
-    "YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT.",
+    "按最新时间排列显示 SAVES 文件夹内的全部存档包。",
+    "连续按两次回车：导入所选存档并重启游戏。",
+    "导入前会自动备份当前存档至 SAVES，安全无损。",
 ];
 /// The note after the first Enter on a save in the list: the second one imports it.
-const CONFIRM_IMPORT: &str = "ENTER AGAIN: IMPORT IT AND RESTART THE GAME";
+const CONFIRM_IMPORT: &str = "再次按回车确认：导入此存档并重启游戏";
 /// The longest save name shown in the list.
 const IMPORT_NAME: usize = 56;
 
+/// Display width in half-width menu columns (ASCII = 1, CJK/wide = 2, tab ignored).
+fn display_width(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| c != '\t')
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// Truncates `s` on a UTF-8 char boundary so its display width stays within `max_cols`.
+fn truncate_cols(s: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for c in s.chars() {
+        let w = if c == '\t' { 0 } else if c.is_ascii() { 1 } else { 2 };
+        if cols + w > max_cols {
+            break;
+        }
+        out.push(c);
+        cols += w;
+    }
+    out
+}
+
 /// A save's file name as the menu's letters can show it.
 fn shown_name(name: &str) -> String {
-    name.chars()
-        .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
-        .take(IMPORT_NAME)
-        .collect()
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() {
+                let u = c.to_ascii_uppercase();
+                if glyph(u as u8) != glyph(b'#') { u } else { '-' }
+            } else if !c.is_control() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    truncate_cols(&cleaned, IMPORT_NAME)
 }
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
@@ -121,29 +153,29 @@ const MFG: &str = "VICTORY_MFG_UNLOCKER";
 /// what is said of it while it is picked.
 const FORCE_MFG: &str = "VICTORY_FORCE_MFG_RTX40";
 const ABOUT_FORCE_MFG: [&str; 3] = [
-    "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD).",
-    "NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X.",
-    "IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.",
+    "RTX 40 系显卡：通过 MFG 模组强制启用 3X DLSS 帧生成。",
+    "RTX 40 缺少硬件帧步调同步，帧间隔可能不如 2X 稳定。",
+    "若显卡不支持将保持 2X，下次启动游戏生效。",
 ];
 const ABOUT_MFG: [&str; 3] = [
-    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
-    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+    "第三方模组：允许 RTX 20/30 系显卡启用 DLSS 帧生成。",
+    "开启后将从 GitHub 自动下载并与 DLSS 帧生成一起加载。",
+    "非 NVIDIA 官方支持功能，如遇崩溃请关闭此项。",
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
-    "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
-    "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
-    "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
+    "缺少 NVIDIA DLSS 运行文件（需从官网下载约 70 MB）。",
+    "使用内置启动器可选择“保存并立即重启”自动下载。",
+    "使用脚本启动时，请先运行 GET-NVIDIA-DLSS.CMD。",
 ];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
 /// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
 /// a restart; a run started with it on changes it, or turns it off, live.
 const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
-    "RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN",
-    "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
-    "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
+    "本次启动未加载帧生成模块，启用此项需要重启游戏。",
+    "选择“保存并立即重启”即可开启帧生成。",
+    "开启后即可在游戏内实时切换倍率或关闭。",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
@@ -157,14 +189,14 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 /// screens (`streamline::Mode::on_console`, #707, #710).
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
-    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
+    "Series S 模式内部渲染分辨率（最终输出为 1920x1080）。",
+    "非720需配DLSS：720质量/626平衡/540性能/360超性能。",
+    "Series S 不支持 DLAA（开启会在启动界面卡死）。",
 ];
 /// The note after the first Enter on it: the second one does it.
-const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
+const CONFIRM_PRELOAD: &str = "再次按回车确认：保存、关闭游戏并开始预加载着色器";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "GITHUB.COM/WENROUDELEMGMO/VICTORY-NVIDIA-3070-LAPTOP-8GB";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -193,7 +225,7 @@ const ADAPTER: &str = "VICTORY_ADAPTER";
 fn adapters() -> &'static [(&'static str, &'static str)] {
     static ALL: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let mut all: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        let mut all: Vec<(&'static str, &'static str)> = vec![("", "自动")];
         #[cfg(windows)]
         // SAFETY: a factory of our own, adapters only described.
         unsafe {
@@ -220,85 +252,76 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
-const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
-const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
-const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
+const ON_UNSET: &[(&str, &str)] = &[("1", "开"), ("", "关")];
+const UNSET_ON: &[(&str, &str)] = &[("", "关"), ("1", "开")];
+const STAGES: &[(&str, &str)] = &[("2", "2 级"), ("1", "1 级"), ("0", "0 (关)")];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
-    "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
-    "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
-    "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+    "在渲染界面前适度提亮过暗的场景像素。",
+    "0% 为关闭，100% 为最大暗部灰阶提亮。",
+    "实时生效并自动保存，无需重启游戏。",
 ];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
-    Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_ADVISOR", label: "性能瓶颈提示 (F2)", values: &[("0", "关"), ("1", "开")], live: true },
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "DLSS 超分辨率", values: &[("quality", "质量"), ("balanced", "平衡"), ("performance", "性能"), ("ultraperformance", "超级性能"), ("dlaa", "DLAA (原生)"), ("off", "关")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "帧生成倍率", values: &[("0", "关"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (最高)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "帧生成类型", values: &[("auto", "自动"), ("dlss", "DLSS"), ("fsr", "FSR 3 (旧卡)"), ("fsr4", "FSR 4 (实验)")], live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
-    Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MOVIE_GATE", label: "过场影片暂停帧生成", values: UNSET_ON, live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: MFG, label: "MFG 解锁模组 (20/30系)", values: UNSET_ON, live: false },
+    Item { var: FORCE_MFG, label: "RTX 40 强制 3X (模组)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "帧率上限", values: &[("1000", "无限制"), ("120", "120"), ("60", "60"), ("30", "30 (主机默认)")], live: false },
+    Item { var: "VICTORY_FPS_LINE", label: "顶部帧率显示", values: &[("1", "开"), ("0", "关")], live: true },
+    Item { var: "VICTORY_PANEL", label: "性能监控面板 (F3)", values: &[("0", "关"), ("1", "开")], live: true },
+    Item { var: "VICTORY_FULLSCREEN", label: "无边框全屏", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_CONTROLS", label: "控制方式", values: &[("", "自动"), ("keyboard", "键鼠"), ("gamepad", "手柄"), ("dualsense", "DualSense 原生")], live: false },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "锁定鼠标指针", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
-    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
-    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "键盘与鼠标模式", values: UNSET_ON, live: false },
+    Item { var: BINDS, label: "按键绑定设置", values: &[("", "按回车打开")], live: false },
+    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "载具视角自动回正", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_IME_ENGLISH", label: "强制英文输入法", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
-    Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: ADAPTER, label: "图形显卡 (GPU)", values: &[("", "自动")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "主机运行模式", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (更快)")], live: false },
+    Item { var: X_RES, label: "SERIES X 分辨率", values: &[("1440", "2560X1440"), ("1080to1440", "1080P 升 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "SERIES S 分辨率", values: &[("720", "1280X720 (原生)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (最快)")], live: false },
     // The layer's switches.
-    // AUTO = what NVIDIA's own override recommends per the mode the picture
-    // is actually upscaled at (M for performance, L for ultra performance,
-    // K for the rest); DEFAULT is the model the game ships with.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
-    Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS 模型预设", values: &[("", "默认"), ("auto", "自动 (按模式)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: "VICTORY_AMBIENT", label: "环境光估算", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "关")], live: false },
+    Item { var: "VICTORY_SHADOW_LIFT", label: "暗部灰阶提亮", values: &[("0", "0% (关)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (最大)")], live: true },
+    Item { var: "VICTORY_PROBE_NEUTRAL", label: "中性探针补光", values: &[("0.3", "开"), ("0", "关")], live: false },
+    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "反射环境估算", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "雾效亮度上限", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "无限制")], live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "光线追踪 (软件)", values: UNSET_ON, live: false },
     // Being measured: off by default (crate::hwrt).
-    Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_HW_RT", label: "硬件光线追踪", values: UNSET_ON, live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
-    // "1" (ON) runs them for testing.
-    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
-    Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
-    Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
-    Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
-    // THIN records the title's list calls on our threads: switches for it and for what goes with it.
-    // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
-    // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
-    // (23.6 frames a second against 21.1, warm cache). Frame generation needs the line of submissions:
-    // without THIN, ASYNC SUBMIT gives it.
-    Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
-    Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_WATER_LIGHT", label: "水体深度光照", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_LEAVE_OUT", label: "面部重定向与热浪", values: &[("02384a60fda6f2d0,731a39171b568298", "已跳过 (推荐)"), ("", "运行 (较慢/拖影)")], live: false },
+    Item { var: "VICTORY_EARLY_DEPTH", label: "提前深度测试", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WC_NO_BACK", label: "跳过大缓冲回拷", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_SOFT_VIEWS", label: "软视图防切镜卡顿", values: &[("copies", "开"), ("", "关")], live: false },
+    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "纹理不等待加载", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_PAINTED_EVERY", label: "重绘纹理检测频率", values: &[("", "关"), ("1", "每帧检测"), ("4", "每 4 帧检测")], live: false },
+    Item { var: "VICTORY_RELAY", label: "异步中继 (提速)", values: STAGES, live: false },
+    Item { var: "VICTORY_CARD_STEPS", label: "显卡端同步步骤", values: STAGES, live: false },
+    Item { var: "VICTORY_PLACED_FILLS", label: "就地拷贝后常量填充", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "精细 GPU 屏障", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_INDIRECT_BATCH", label: "间接绘制批处理", values: STAGES, live: false },
+    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "显卡比对阈值 (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
+    Item { var: "VICTORY_PORT_CONSTANTS", label: "常量堆就地驻留", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_THIN", label: "多线程指令录制", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_JOIN_PARTS", label: "指令合并批数", values: &[("8", "8"), ("", "1 (关)")], live: false },
+    Item { var: "VICTORY_ASYNC_SUBMIT", label: "异步提交线程", values: UNSET_ON, live: false },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -306,214 +329,214 @@ const ITEMS: &[Item] = &[
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
         "VICTORY_ADVISOR" => [
-            "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
-            "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
-            "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
+            "在屏幕顶部实时显示当前限制帧率的瓶颈（显卡、CPU 或",
+            "正在编译着色器）并给出优化建议。",
+            "游玩过程中可随时按 F2 开关。",
         ],
         DLSS => [
-            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
-            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
-            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+            "NVIDIA DLSS：以较低分辨率渲染再由 AI 智能超分。",
+            "质量画质最佳，性能帧率更高，需 RTX 显卡支持。",
+            "关闭则按游戏原生路径输出画面。",
         ],
         FRAMEGEN => [
-            "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
-            "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
-            "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
+            "在游戏真实帧之间智能插帧，让动态画面大幅更流畅，",
+            "略微增加输入延迟。2X 为双倍帧率显示。",
+            "3X 及以上倍率需 RTX 50 系显卡或使用模组解锁。",
         ],
         "VICTORY_MENU_FG_TYPE" => [
-            "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
-            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
-            "YOUR CARD RUNS.",
+            "选择帧生成后端：RTX 40+ 支持 DLSS 帧生成，",
+            "旧款显卡可使用 AMD FSR 3（仅 2X）或代理模组。",
+            "选择“自动”将按当前显卡自动匹配。",
         ],
         "VICTORY_MOVIE_GATE" => [
-            "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
-            "IN THE WORLD THE GAME WORKS ON A MOVIE NEARLY EVERY FRAME,",
-            "SO ON MAY LEAVE FRAME GENERATION OFF THE WHOLE TIME.",
+            "开启：游戏播放 Bink 影片时自动暂停帧生成。",
+            "实机世界中游戏几乎每帧都会调用影片解码，",
+            "因此开启可能导致全程停用帧生成，建议保持关闭。",
         ],
         "VICTORY_MENU_FPS" => [
-            "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
-            "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
-            "COOLER. NONE: AS MANY AS THE PC MAKES.",
+            "限制最高显示帧率。30 帧为主机原生锁定标准。",
+            "适当限帧可让帧间隔更平稳并降低显卡温度。",
+            "选择“无限制”则按硬件能力全速输出。",
         ],
         "VICTORY_FPS_LINE" => [
-            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
-            "AND THE TIME EACH FRAME TAKES.",
+            "在屏幕左上角显示简洁的当前帧率与单帧耗时信息。",
+            "开启帧生成时会同时显示基础帧率与插帧后帧率。",
             "",
         ],
         "VICTORY_PANEL" => [
-            "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
-            "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
-            "OFF WHILE YOU PLAY.",
+            "显示详细性能监控面板：帧耗时、显存/内存占用、",
+            "上传与回拷耗时及实时曲线图。",
+            "游玩过程中可随时按 F3 开关。",
         ],
         "VICTORY_FULLSCREEN" => [
-            "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
-            "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
+            "开启：以无边框全屏窗口铺满整个显示器。",
+            "关闭：普通可移动、可缩放的桌面窗口模式。",
             "",
         ],
         "VICTORY_CONTROLS" => [
-            "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
-            "KEYBOARD IS ON. GAMEPAD, DUALSENSE: CONTROLLERS ONLY.",
-            "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
+            "自动：默认手柄提示，开启键鼠模式后切换键鼠提示。",
+            "手柄 / DualSense：仅使用手柄；键鼠：始终识别键鼠。",
+            "",
         ],
         "VICTORY_MOUSE_CAPTURE" => [
-            "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
-            "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
+            "开启：游玩时将鼠标锁定在游戏窗口内并隐藏指针。",
+            "关闭：鼠标指针保持自由移动，不被窗口捕获。",
             "",
         ],
         "VICTORY_MNK" => [
-            "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
-            "BINDINGS), AND THE GAME SHOWS KEYBOARD PROMPTS.",
-            "OFF: CONTROLLERS ONLY, WITH CONTROLLER PROMPTS.",
+            "开启：使用键盘和鼠标游玩（可在按键绑定中改键），",
+            "同时游戏内切换为键鼠按键提示。",
+            "关闭：仅使用手柄并显示手柄按键提示。",
         ],
         BINDS => [
-            "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
-            "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
-            "KEYBOARD ON.",
+            "按回车打开键位列表，可自定义各动作对应的按键或鼠标键。",
+            "需先开启“键盘与鼠标模式”并重启游戏后方可编辑。",
+            "",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
-            "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
-            "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
+            "开启：驾驶载具移动时镜头会自动回正至车尾方向。",
+            "关闭：镜头停留在您手动调整的角度，不自动回正。",
             "",
         ],
         "VICTORY_IME_ENGLISH" => [
-            "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME",
-            "WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.",
+            "开启：在游戏窗口内强制切换英文键盘布局，",
+            "防止中文输入法拦截 WASD 等游戏控制按键。",
             "",
         ],
         ADAPTER => [
-            "WHICH GRAPHICS CARD RUNS THE GAME, ON A PC WITH MORE",
-            "THAN ONE. AUTO LETS WINDOWS AND THE GAME PICK.",
+            "多显卡电脑可在此指定运行游戏所使用的独立显卡。",
+            "选择“自动”将交由 Windows 与游戏自动选取。",
             "",
         ],
         "VICTORY_MENU_CONSOLE" => [
-            "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
-            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
-            "SMALLER CARDS.",
+            "选择兼容层模拟的主机型号。Series X 画质与分辨率更高；",
+            "Series S 负载更轻、帧率更快，推荐 8 GB 显存显卡使用。",
+            "",
         ],
         X_RES => [
-            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
-            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
+            "Series X 模式下的渲染分辨率，分辨率越低帧率越高。",
+            "1080P 升 1440P 表示内部 1080P 渲染并放大至 1440P 输出。",
             "",
         ],
         S_RES => ABOUT_S_RES,
         "VICTORY_DLSS_PRESET" => [
-            "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
-            "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
-            "OR PICK ONE YOURSELF.",
+            "选择 DLSS 超分使用的神经网络预设模型。",
+            "默认采用游戏自带模型；自动则按当前挡位选用推荐预设。",
+            "也可手动指定 K / J / M / L 预设。",
         ],
         "VICTORY_AMBIENT" => [
-            "LIGHT FOR PLACES THE GAME LIGHTS WITH ITS RAY TRACING,",
-            "MADE WITHOUT IT. HIGHER IS BRIGHTER IN SHADE.",
-            "OFF: NONE, SO ROOMS AND SHADOWS ARE DARKER.",
+            "在未开启光追时，为阴影与室内区域补充估算环境光照。",
+            "数值越高阴影处越明亮；关闭则室内和暗部会较黑。",
+            "",
         ],
         "VICTORY_PROBE_NEUTRAL" => [
-            "ON: PLAIN GRAY LIGHT WHERE THE LIGHT ESTIMATE HAS NONE,",
-            "IN PLACE OF A COLOURED CAST. NO EFFECT WITH RAY TRACING",
-            "ON OR LIGHT ESTIMATE OFF.",
+            "开启：在缺少环境光估算的区域填充中性灰光，避免偏色。",
+            "开启光追或关闭环境光估算时此项不生效。",
+            "",
         ],
         "VICTORY_AMBIENT_SPECULAR" => [
-            "ON: REFLECTIONS GET A STAND-IN FOR WHAT THEY WOULD SHOW,",
-            "IN PLACE OF THE SKY. IT CAN TAKE ODD COLOURS: OFF IF",
-            "REFLECTIONS LOOK WRONG.",
+            "开启：为非光追反射提供近似环境反射贴图替代天空。",
+            "若个别表面反射颜色异常，可尝试关闭此项。",
+            "",
         ],
         "VICTORY_AMBIENT_AIR" => [
-            "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
-            "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
+            "限制大气雾效与空气散射的最高亮度上限。",
+            "较低数值可避免雾气发白过曝；无限制则按游戏原样渲染。",
             "",
         ],
         "VICTORY_BVH_BUILDER" => [
-            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
-            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
-            "OFF: LIGHT ESTIMATE STANDS IN.",
+            "启用游戏内光线追踪（全局光照、阴影与反射）。",
+            "画面最真实，但显著降低帧率并大幅增加显存占用。",
+            "关闭时将自动改用轻量级环境光估算替代。",
         ],
         "VICTORY_HW_RT" => [
-            "THE RAYS OF THE GAME ON THE RAY TRACING CORES OF THE CARD.",
-            "A TRIAL: IN PLACE OF RAY TRACING ABOVE, NOT WITH IT.",
-            "THE RAY TRACING SHADERS ARE TRANSLATED AGAIN.",
+            "使用显卡硬件光追核心（RT Core）加速光线追踪计算。",
+            "实验性功能：用于替代软件光追，而非同时开启。",
+            "切换后需重新转译光追着色器。",
         ],
         "VICTORY_WATER_LIGHT" => [
-            "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
-            "WATER IS DARKER AND BLUER, A LITTLE FASTER.",
+            "开启：渲染水体深度光照与散射效果。",
+            "关闭：水面颜色偏深蓝，可略微提升帧率。",
             "",
         ],
         "VICTORY_LEAVE_OUT" => [
-            "LEFT OUT: TWO STEPS OF THE GAME ARE SKIPPED, THE FACE",
-            "RELOCATION AND THE HEAT HAZE. FASTER, AND THEY BROKE THE",
-            "PICTURE ON SOME CARDS. RUN: THE GAME DOES BOTH.",
+            "已跳过（推荐）：跳过面部重定向与热浪两项问题着色器，",
+            "可提升帧率并避免部分显卡画面拖影错乱。",
+            "运行：完整执行上述两项（较慢且可能出现拖影）。",
         ],
         "VICTORY_EARLY_DEPTH" => [
-            "ON: PIXELS HIDDEN BEHIND OTHERS ARE DROPPED BEFORE THEY",
-            "ARE COLOURED, AS ON THE CONSOLE. FASTER. OFF IS FOR",
-            "TESTS.",
+            "开启：在着色前提前剔除被遮挡像素（与主机一致），",
+            "可有效提升 GPU 性能。关闭仅用于排查渲染异常。",
+            "",
         ],
         "VICTORY_WC_NO_BACK" => [
-            "ON: WHAT SHADERS WRITE INTO BIG BUFFERS STAYS ON THE",
-            "CARD, NOT COPIED BACK TO THE PC EACH FRAME. FASTER.",
-            "OFF ONLY TO TEST A MISSING PART OF THE PICTURE.",
+            "开启：着色器写入大型缓冲的数据保留在显存，不每帧回拷",
+            "至系统内存，显著提速。仅排查画面缺失时才需关闭。",
+            "",
         ],
         "VICTORY_SOFT_VIEWS" => [
-            "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
-            "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
+            "开启：将游戏重复映射的内存改用软拷贝方式管理，",
+            "可避免过场切镜时触发系统视图映射卡死。",
             "",
         ],
         "VICTORY_TEXTURE_NO_WAIT" => [
-            "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
-            "NOT WAITED FOR. FEWER STALLS, A BLURRY TEXTURE FOR A",
-            "MOMENT.",
+            "开启：纹理仍在加载时不阻塞等待，先用低清贴图显示。",
+            "可减少卡顿，但刚加载时可能短暂出现模糊贴图。",
+            "",
         ],
         "VICTORY_PAINTED_EVERY" => [
-            "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",
-            "LOOKED AT THIS OFTEN. OFTENER SHOWS CHANGES SOONER,",
-            "BUT COSTS TIME. OFF: THE USUAL CHECKS.",
+            "控制隐式重绘纹理的轮询检测频率。",
+            "检测越频繁画面更新越及时，但会消耗更多 CPU 性能。",
+            "关闭则采用默认常规检测策略。",
         ],
         "VICTORY_RELAY" => [
-            "SENDS THE DRAWING OF THE GAME TO THE CARD FROM A THREAD",
-            "OF OURS. HIGHER STAGES ARE FASTER, AND MAY SHOW BROKEN",
-            "TRIANGLES ON SOME PCS: LOWER IT IF THEY DO.",
+            "由独立中继线程向显卡提交渲染任务并回拷结果。",
+            "级别越高速度越快；若出现破面三角形请降低级别。",
+            "",
         ],
         "VICTORY_CARD_STEPS" => [
-            "STEPS THAT WAITED FOR THE CARD ON THE CPU ARE DONE ON THE",
-            "CARD IN ORDER. HIGHER STAGES ARE FASTER: LOWER IT IF",
-            "THE PICTURE BREAKS.",
+            "将原本需 CPU 等待显卡的步骤移至显卡端按序执行。",
+            "级别越高越流畅；如画面异常可降低级别排查。",
+            "",
         ],
         "VICTORY_PLACED_FILLS" => [
-            "ON: A FILL THAT READS WHAT A COPY JUST WROTE TAKES IT",
-            "FROM THE CARD, NOT AFTER A WAIT. FASTER ON SOME PCS.",
+            "开启：读取刚拷贝数据的填充操作直接从显卡端取数，",
+            "省去 CPU 等待，部分配置上可提升流畅度。",
             "",
         ],
         "VICTORY_NARROW_BARRIERS" => [
-            "ON: THE WAITS BETWEEN GPU WORK COVER ONLY WHAT IS USED,",
-            "NOT EVERYTHING. CAN BE FASTER. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "开启：收窄 GPU 同步屏障范围，仅同步实际用到的资源。",
+            "有助于提升显卡并行度；若出现画面花屏请关闭。",
+            "",
         ],
         "VICTORY_INDIRECT_BATCH" => [
-            "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
-            "HIGHER STAGES BATCH MORE: FASTER. LOWER IT IF PARTS OF",
-            "THE PICTURE GO MISSING.",
+            "将显卡驱动的间接绘制调用按批次合并提交。",
+            "级别越高批处理越多越快；若局部模型消失请降低级别。",
+            "",
         ],
         "VICTORY_CARD_BUFFERS_MIN_KB" => [
-            "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
-            "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
-            "CPU TIME, MORE CARD MEMORY.",
+            "在显卡端进行变更比对的最小缓冲阈值（单位 KB）。",
+            "数值越小越多缓冲驻留显存，CPU 更省但显存占用略增。",
+            "",
         ],
         "VICTORY_PORT_CONSTANTS" => [
-            "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
-            "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "开启：尝试将游戏小型图形堆直接就地驻留于显存中。",
+            "实验性选项：若画面异常请关闭。",
+            "",
         ],
         "VICTORY_THIN" => [
-            "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",
-            "THREADS. USUALLY FASTER. FRAME GENERATION NEEDS IT, OR",
-            "ASYNC SUBMIT.",
+            "开启：使用兼容层多线程并行录制游戏渲染指令，通常更快。",
+            "开启帧生成需要启用此项（或启用下方“异步提交线程”）。",
+            "",
         ],
         "VICTORY_JOIN_PARTS" => [
-            "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
-            "ONE. 8 SENDS FEWER, BIGGER PIECES: LESS CPU TIME.",
+            "合并提交至显卡的命令列表分段数量。",
+            "设为 8 可减少提交次数，显著降低 CPU 准备开销。",
             "",
         ],
         "VICTORY_ASYNC_SUBMIT" => [
-            "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
-            "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
+            "开启：由独立后台线程按序向显卡提交渲染指令，",
+            "可在关闭“多线程指令录制”时仍正常运行帧生成。",
             "",
         ],
         MFG => ABOUT_MFG,
@@ -525,41 +548,41 @@ fn about_item(var: &str) -> [&'static str; 3] {
 
 /// What the action lines without a note of their own do.
 const ABOUT_SAVE_RESTART: [&str; 3] = [
-    "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM.",
-    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "保存当前所有设置并立即重启游戏使其生效。",
+    "注意：自上次游戏自动/手动存档以来的未保存进度会丢失。",
     "",
 ];
 const ABOUT_SAVE_NEXT: [&str; 3] = [
-    "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS",
-    "SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.",
+    "保存当前设置，在下次启动游戏时生效。",
+    "每次调整选项时也已自动保存，此项用于再次确认写入。",
     "",
 ];
 const ABOUT_RESET: [&str; 3] = [
-    "DELETES YOUR SAVED SETTINGS: THE LAUNCHER DEFAULTS COME",
-    "BACK AT THE NEXT START. YOUR GAME SAVES ARE KEPT.",
+    "删除自定义设置文件，下次启动将恢复为启动器默认参数。",
+    "此操作不会影响您的游戏进度存档。",
     "",
 ];
 const ABOUT_CLOSE: [&str; 3] = [
-    "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.",
+    "关闭 F1 设置菜单，所有修改均已自动保存。",
     "",
     "",
 ];
 const ABOUT_SAVE_QUIT: [&str; 3] = [
-    "SAVES THESE SETTINGS AND CLOSES THE GAME.",
-    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "保存当前设置并立即关闭游戏进程。",
+    "注意：自上次存档以来的未保存进度将会丢失。",
     "",
 ];
 /// The lines after the settings; the three that save are the last.
 const ACTIONS: [&str; 9] = [
-    "PRELOAD SHADERS (RESTARTS THE GAME)",
-    "CLEAR SHADER CACHE (RESTARTS THE GAME)",
-    "RESET ALL TO PLAY DEFAULTS",
-    "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
-    "IMPORT SAVE (PICK FROM SAVES)",
-    "CLOSE",
-    "SAVE AND CLOSE GAME",
-    "SAVE AND RESTART NOW",
-    "SAVE FOR NEXT START",
+    "预加载着色器 (重启游戏)",
+    "清除着色器缓存 (重启游戏)",
+    "恢复启动器默认设置",
+    "导出存档 (至游戏目录 SAVES)",
+    "导入存档 (从 SAVES 列表选择)",
+    "关闭菜单",
+    "保存并退出游戏",
+    "保存并立即重启",
+    "保存并下次生效",
 ];
 /// The line that closes the menu, and the lines that save: and close the game, and start it
 /// again, and no more.
@@ -570,16 +593,16 @@ const SAVE_NEXT: usize = 8;
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
-const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
-const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
-const BINDS_BACK: &str = "BACK TO THE SETTINGS";
-const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
+const BINDS_TITLE: &str = "按键绑定设置                      按 ESC 返回";
+const BINDS_HELP: &str = "上下键选择  按回车后按下目标键盘按键或鼠标键";
+const BINDS_BACK: &str = "返回设置菜单";
+const BINDS_OFF: &str = "请先开启“键盘与鼠标模式”并重启游戏";
 /// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
-const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
+const BINDS_LOST: &str = "未修改：游戏窗口已失去焦点";
 const ABOUT_BINDS: [&str; 3] = [
-    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
-    "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
-    "SAVED TO BINDINGS.INI AND USED AT ONCE.",
+    "按回车后按下任意键盘键或鼠标按键即可替换当前绑定。",
+    "按 ESC 取消绑定；左右方向键可调节鼠标灵敏度。",
+    "所有修改会立即写入 BINDINGS.INI 并实时生效。",
 ];
 
 /// What the start a restart asks for does before the game.
@@ -649,11 +672,10 @@ fn mark_written(mark: &std::path::Path) -> bool {
 /// The start's notice lines for the warm-up start ([`warmup_seconds`]).
 pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     vec![
-        "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP".to_owned(),
-        format!("THE GAME RESTARTS BY ITSELF {seconds} SECONDS AFTER IT"),
-        "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)".to_owned(),
-        "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:".to_owned(),
-        "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS".to_owned(),
+        "当前版本首次启动：正在执行一次性着色器预热".to_owned(),
+        format!("进入游戏画面 {seconds} 秒后将自动重启以达到最佳流畅度"),
+        "请在标题界面按 A / 回车 进入游戏世界".to_owned(),
+        "每个新版本仅执行一次，可避免首次启动锁帧卡顿".to_owned(),
         String::new(),
     ]
 }
@@ -746,7 +768,7 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
         Some(i) => item.values()[i].1.to_owned(),
-        None if value.is_empty() => "NOT SET".to_owned(),
+        None if value.is_empty() => "未设置".to_owned(),
         None => value.to_ascii_uppercase(),
     }
 }
@@ -899,7 +921,7 @@ fn hit_test_menu_box(
 
 /// Direction (`-1` or `+1`) for a click at character column `col` on setting row `row`.
 fn setting_step(row: usize, col: u32) -> isize {
-    let lt_col = 2 + ITEMS[row].label.chars().count().max(27) as u32 + 1;
+    let lt_col = 2 + display_width(ITEMS[row].label).max(27) as u32 + 1;
     if col <= lt_col + 1 { -1 } else { 1 }
 }
 
@@ -918,7 +940,169 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
+/// Renders UTF-8 (Chinese + ASCII) menu lines with native Windows GDI (`Microsoft YaHei UI`)
+/// into a top-down 32-bit DIB and converts it to the swap-chain pixel format.
+fn paint_gdi(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+        CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+        FF_SWISS, FW_NORMAL, GdiFlush, HGDIOBJ, LOGFONTW, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT, TextOutW,
+    };
+
+    let (width, height) = size(scale);
+    let bytes = colours[0].len();
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // SAFETY: local offscreen GDI memory DC, top-down 32-bit DIB, and font; all handles freed before return.
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return None;
+        }
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(hdc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(hdc);
+            return None;
+        }
+        let old_bmp = SelectObject(hdc, HGDIOBJ(bmp.0));
+
+        let mut lf = LOGFONTW {
+            lfHeight: -(((CELL.1 * scale) as i32 - 2).max(8)),
+            lfWeight: FW_NORMAL.0 as i32,
+            lfCharSet: DEFAULT_CHARSET,
+            lfOutPrecision: OUT_TT_PRECIS,
+            lfClipPrecision: CLIP_DEFAULT_PRECIS,
+            lfQuality: ANTIALIASED_QUALITY,
+            lfPitchAndFamily: (DEFAULT_PITCH.0 | FF_SWISS.0) as u8,
+            ..Default::default()
+        };
+        let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().collect();
+        for (dst, &src) in lf.lfFaceName.iter_mut().zip(&face) {
+            *dst = src;
+        }
+        let font = CreateFontIndirectW(&lf);
+        let old_font = if !font.0.is_null() { SelectObject(hdc, HGDIOBJ(font.0)) } else { HGDIOBJ::default() };
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+
+        let draw_text = |x: i32, y: i32, text: &str| {
+            if text.is_empty() {
+                return;
+            }
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let _ = TextOutW(hdc, x, y, &wide);
+        };
+
+        let left_x = (RIM * scale) as i32;
+        let text_x = ((RIM + 2 * CELL.0) * scale) as i32;
+        let val_x = ((RIM + 30 * CELL.0) * scale) as i32;
+
+        for (row_idx, line) in lines.iter().enumerate().take(LINES as usize) {
+            if line.is_empty() {
+                continue;
+            }
+            let y = ((RIM + row_idx as u32 * CELL.1) * scale) as i32;
+            let (selected, rest) = if let Some(r) = line.strip_prefix("> ") {
+                (true, r)
+            } else if let Some(r) = line.strip_prefix("  ") {
+                (false, r)
+            } else {
+                (false, line.as_str())
+            };
+            let start_x = if selected || line.starts_with("  ") { text_x } else { left_x };
+            if let Some((left, right)) = rest.split_once('\t') {
+                draw_text(start_x, y, left.trim_end());
+                draw_text(val_x, y, right);
+            } else {
+                draw_text(start_x, y, rest);
+            }
+        }
+
+        let _ = GdiFlush();
+        let src = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
+        let smooth_sdr = bytes == 4 && colours[0] == [0, 0, 0, 0xFF] && colours[1] == [0xFF, 0xFF, 0xFF, 0xFF];
+        let mut out = vec![0u8; pitch * height as usize];
+        for y in 0..height as usize {
+            let dst_row = y * pitch;
+            let src_row = y * width as usize * 4;
+            for x in 0..width as usize {
+                let luma = src[src_row + x * 4 + 1];
+                let at = dst_row + x * bytes;
+                if smooth_sdr {
+                    out[at] = luma;
+                    out[at + 1] = luma;
+                    out[at + 2] = luma;
+                    out[at + 3] = 0xFF;
+                } else {
+                    let colour = colours[usize::from(luma >= 96)];
+                    out[at..at + bytes].copy_from_slice(colour);
+                }
+            }
+        }
+
+        // Paint crisp geometric selection triangle for the active row (`> `).
+        for (row_idx, line) in lines.iter().enumerate().take(LINES as usize) {
+            if !line.starts_with('>') {
+                continue;
+            }
+            let base_y = RIM + row_idx as u32 * CELL.1;
+            for gy in 0..GLYPH.1 {
+                for gx in 0..GLYPH.0 {
+                    if (SELECTION_MARKER[gy as usize] >> (GLYPH.0 - 1 - gx)) & 1 == 0 {
+                        continue;
+                    }
+                    for sy in 0..scale {
+                        let py = ((base_y + gy) * scale + sy) as usize;
+                        for sx in 0..scale {
+                            let px = ((RIM + gx) * scale + sx) as usize;
+                            let at = py * pitch + px * bytes;
+                            if at + bytes <= out.len() {
+                                out[at..at + bytes].copy_from_slice(colours[1]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !old_font.0.is_null() {
+            let _ = SelectObject(hdc, old_font);
+        }
+        if !font.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        let _ = SelectObject(hdc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(hdc);
+        Some(out)
+    }
+}
+
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    if lines.iter().any(|l| !l.is_ascii() || l.contains('\t'))
+        && let Some(out) = paint_gdi(lines, scale, colours, pitch)
+    {
+        return out;
+    }
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
@@ -1123,11 +1307,11 @@ impl Menu {
             return self.bind_lines(b);
         }
         let visible = self.main_visible_rows();
-        let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
+        let pad_help = "十字键/方向键选择切换  A/叉键或回车执行";
         let (title, help) = match crate::settings_pad_mode() {
-            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
+            crate::SettingsPadMode::StickShortcut => ("设置菜单         F1/ESC 或 L3+R3 或 B/圆圈 关闭", pad_help),
+            crate::SettingsPadMode::MenuOnly => ("设置菜单              F1/ESC 或 B/圆圈 关闭", pad_help),
+            crate::SettingsPadMode::Off => ("设置菜单                          F1 / ESC 关闭", "上下选择  左右切换  回车执行  支持鼠标点击与滚轮"),
         };
         let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         for row in visible {
@@ -1135,12 +1319,12 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let mark = if *value != self.started[row] { if live(item) { " *实时" } else { " *" } } else if live(item) { " 实时" } else { "" };
+                format!("{cursor} {}\t< {shown} >{mark}", item.label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(truncate_cols(&line, COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
@@ -1185,7 +1369,7 @@ impl Menu {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.push(if self.note.is_empty() { "* = 已修改：除标有“实时”外，将在下次启动生效".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
@@ -1200,18 +1384,18 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    format!("{cursor} {label}\t{}", if value.is_empty() { "未绑定" } else { &value })
                 }
                 None => format!("{cursor} {BINDS_BACK}"),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(truncate_cols(&line, COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
         out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.push(if self.note.is_empty() { "* = 已修改：除标有“实时”外，将在下次启动生效".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
@@ -1230,15 +1414,15 @@ impl Menu {
         };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
-        self.note = self.note.chars().take(COLUMNS as usize).collect();
+        self.note = if b.set(name, &key) { format!("{label}：{}", key.to_ascii_uppercase()) } else { "无法保存 BINDINGS.INI".to_owned() };
+        self.note = truncate_cols(&self.note, COLUMNS as usize);
         self.changed = true;
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
     fn pick_lines(&self) -> Vec<String> {
         let (title, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
-            ("IMPORT SAVE                 ESC OR B/CIRCLE GOES BACK", "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT")
+            ("导入存档                ESC 或 B/圆圈 返回", "上下键选择  连续按两次回车或 A/叉键 导入")
         } else {
             (PICK_TITLE, PICK_HELP)
         };
@@ -1250,14 +1434,14 @@ impl Menu {
         for row in visible {
             let cursor = if row == self.import_at { '>' } else { ' ' };
             let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            out.push(truncate_cols(&format!("{cursor} {name}"), COLUMNS as usize));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
         out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.push(if self.note.is_empty() { format!("SAVES 目录共 {} 个存档", self.imports.len()) } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
@@ -1284,7 +1468,7 @@ impl Menu {
         }
         self.note.clear();
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
-            "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
+            "需要重启游戏以启用帧生成".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
     }
@@ -1342,7 +1526,7 @@ impl Menu {
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
         let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            self.note = "未找到设置文件保存目录".to_owned();
             return false;
         };
         self.save_to(&path)
@@ -1402,18 +1586,18 @@ impl Menu {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
                 self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
-                    "SAVED. APPLIES AT THE NEXT START"
+                    "已保存，将在下次启动生效"
                 } else {
                     // Started some other way (a script, another launcher): the file `victory play`
                     // reads at every start, which this start did not.
-                    "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME"
+                    "已保存（由 VICTORY.EXE 启动时生效）"
                 }
                 .to_owned();
                 true
             }
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "settings menu: not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                self.note = "无法保存设置文件".to_owned();
                 false
             }
         }
@@ -1436,7 +1620,7 @@ impl Menu {
             Some(_) => ("$env:VICTORY_MENU_PLAY".to_owned(), get("VICTORY_MENU_ARGS")),
             None => {
                 let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
-                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    self.note = "已保存，请手动重新启动游戏".to_owned();
                     return;
                 };
                 let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
@@ -1470,7 +1654,7 @@ impl Menu {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                self.note = "已保存，但自动重启失败".to_owned();
             }
         }
     }
@@ -1509,7 +1693,7 @@ impl Menu {
             // host could not write would have the game come back here for
             // ever, so this start goes on at its slow pace instead.
             tracing::warn!(mark = %mark.display(), "first start: the warmed mark could not be written; the game goes on, no restart");
-            self.note = "WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON".to_owned();
+            self.note = "预热完成但标记写入失败，继续本次运行".to_owned();
         }
     }
 
@@ -1523,22 +1707,22 @@ impl Menu {
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = "本次启动未配置存档目录".to_owned();
             return;
         };
         let name = format!("save {}", crate::save_share::stamp());
         match crate::save_share::export(&data, &share, &name) {
             Ok(to) => {
                 tracing::info!(to = %to.display(), "settings menu: save exported");
-                self.note = format!("EXPORTED TO SAVES: {}.ZIP", shown_name(&name));
+                self.note = format!("已导出至 SAVES：{}.ZIP", shown_name(&name));
                 self.read_imports();
             }
             Err(e) => {
                 tracing::warn!(error = %e, share = %share.display(), "settings menu: save not exported");
                 self.note = if e.kind() == std::io::ErrorKind::NotFound {
-                    "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET"
+                    "无可导出内容：游戏尚未生成存档"
                 } else {
-                    "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN"
+                    "导出失败：无法写入游戏目录"
                 }
                 .to_owned();
             }
@@ -1548,19 +1732,19 @@ impl Menu {
     /// Stages the save picked to be put in place at the next start, and starts the game again.
     fn import_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = "本次启动未配置存档目录".to_owned();
             return;
         };
         let Some(name) = self.imports.get(self.import_at).cloned() else {
-            self.note = "NO SAVE TO IMPORT: PUT ONE IN SAVES FIRST".to_owned();
+            self.note = "无可用存档：请先将 ZIP 放入 SAVES 目录".to_owned();
             return;
         };
         if let Err(e) = crate::save_share::stage(&data, &share, &name) {
             tracing::warn!(error = %e, name, "settings menu: save import not staged");
             self.note = if e.kind() == std::io::ErrorKind::NotFound {
-                "IMPORT FAILED: NO SAVE IN THAT ZIP"
+                "导入失败：压缩包内未找到存档"
             } else {
-                "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"
+                "导入失败：压缩包已损坏或非有效存档"
             }
             .to_owned();
             return;
@@ -1571,7 +1755,7 @@ impl Menu {
         self.note.clear();
         self.restart_as(Then::Play, true);
         if !self.note.is_empty() {
-            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
+            self.note = "已导入但重启失败，请立即手动关闭游戏".to_owned();
         }
     }
 
@@ -1580,7 +1764,7 @@ impl Menu {
         if let Some(path) = settings_file() {
             self.reset_at(&path);
         } else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            self.note = "未找到设置文件保存目录".to_owned();
         }
     }
 
@@ -1589,10 +1773,10 @@ impl Menu {
             && error.kind() != io::ErrorKind::NotFound
         {
             tracing::warn!(path = %path.display(), %error, "settings menu: reset failed");
-            self.note = "COULD NOT RESET THE SETTINGS FILE".to_owned();
+            self.note = "无法重置设置文件".to_owned();
             return;
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        self.note = "已重置，下次启动恢复默认设置".to_owned();
     }
 
     /// Changes a setting and saves it at once: many players changed settings and closed the
@@ -1600,7 +1784,7 @@ impl Menu {
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
         if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
+            self.note = "已保存并实时生效".to_owned();
         }
     }
 
@@ -1772,12 +1956,12 @@ impl Menu {
             } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
                 let step = if hit.col <= 30 { -1 } else { 1 };
                 self.note = match b.sensitivity(step) {
-                    Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                    Some(v) => format!("鼠标灵敏度：{v}"),
+                    None => "无法保存 BINDINGS.INI".to_owned(),
                 };
             } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
                 b.listen();
-                self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                self.note = truncate_cols(&format!("请按下键盘键或鼠标键：{label}"), COLUMNS as usize);
             }
         } else if hit.row < ITEMS.len() {
             self.at = hit.row;
@@ -1939,14 +2123,14 @@ impl Menu {
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                                Some(v) => format!("鼠标灵敏度：{v}"),
+                                None => "无法保存 BINDINGS.INI".to_owned(),
                             };
                         }
                         VK_RETURN if !sensitivity => {
                             let label = binds::ROWS[b.at].1;
                             b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                            self.note = truncate_cols(&format!("请按下键盘键或鼠标键：{label}"), COLUMNS as usize);
                         }
                         _ => {}
                     }
@@ -2072,27 +2256,27 @@ mod binds {
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
     pub(super) const ROWS: [(&str, &str); 21] = [
-        ("MoveUp", "MOVE FORWARD"),
-        ("MoveDown", "MOVE BACK"),
-        ("MoveLeft", "MOVE LEFT"),
-        ("MoveRight", "MOVE RIGHT"),
-        ("RT", "RT (SHOOT, ACCELERATE)"),
-        ("LT", "LT (AIM, BRAKE)"),
-        ("A", "A (CONFIRM)"),
-        ("B", "B (BACK)"),
+        ("MoveUp", "向前移动"),
+        ("MoveDown", "向后移动"),
+        ("MoveLeft", "向左移动"),
+        ("MoveRight", "向右移动"),
+        ("RT", "RT (射击/油门)"),
+        ("LT", "LT (瞄准/刹车)"),
+        ("A", "A (确认)"),
+        ("B", "B (返回)"),
         ("X", "X"),
-        ("Y", "Y (CAR IN OR OUT)"),
+        ("Y", "Y (上下车)"),
         ("LB", "LB"),
         ("RB", "RB"),
-        ("LS", "LEFT STICK CLICK"),
-        ("RS", "RIGHT STICK CLICK"),
-        ("Menu", "MENU"),
-        ("View", "VIEW"),
-        ("DpadUp", "D-PAD UP"),
-        ("DpadDown", "D-PAD DOWN"),
-        ("DpadLeft", "D-PAD LEFT"),
-        ("DpadRight", "D-PAD RIGHT"),
-        (SENSITIVITY, "MOUSE SENSITIVITY"),
+        ("LS", "左摇杆按下 (LS)"),
+        ("RS", "右摇杆按下 (RS)"),
+        ("Menu", "菜单键 (Menu)"),
+        ("View", "视图键 (View)"),
+        ("DpadUp", "十字键 上"),
+        ("DpadDown", "十字键 下"),
+        ("DpadLeft", "十字键 左"),
+        ("DpadRight", "十字键 右"),
+        (SENSITIVITY, "鼠标灵敏度"),
     ];
 
     pub(super) struct Binds {
@@ -2273,12 +2457,12 @@ mod tests {
     #[test]
     fn every_line_says_what_it_does() {
         use super::{
-            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
+            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, display_width,
         };
         let fits = |line: &str| {
-            assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
+            assert!(display_width(line) <= COLUMNS as usize, "too long ({}): {line}", display_width(line));
             for c in line.chars() {
-                assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
+                assert!(!c.is_control(), "{c:?} in {line}");
             }
         };
         for item in ITEMS {
@@ -2320,7 +2504,7 @@ mod tests {
 
         let mut menu = settings_test_menu();
         assert!(!menu.save_to(&file));
-        assert_eq!(menu.note, "COULD NOT SAVE THE SETTINGS FILE");
+        assert_eq!(menu.note, "无法保存设置文件");
         assert_ne!(menu.started[0], menu.values[0]);
         assert_eq!(std::fs::read(&file).unwrap(), original);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -2352,16 +2536,16 @@ mod tests {
         let mut menu = settings_test_menu();
 
         menu.reset_at(&file);
-        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+        assert_eq!(menu.note, "已重置，下次启动恢复默认设置");
 
         std::fs::write(&file, b"VICTORY_TEST=1\r\n").unwrap();
         menu.reset_at(&file);
-        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+        assert_eq!(menu.note, "已重置，下次启动恢复默认设置");
         assert!(!file.exists());
 
         std::fs::create_dir(&file).unwrap();
         menu.reset_at(&file);
-        assert_eq!(menu.note, "COULD NOT RESET THE SETTINGS FILE");
+        assert_eq!(menu.note, "无法重置设置文件");
         assert!(file.is_dir());
     }
 
@@ -2394,17 +2578,17 @@ mod tests {
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
         let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
-        assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
+        assert_eq!(shown_value(&ITEMS[row], ""), "0% (关)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
             menu.change_and_save(row, 1);
             // The same value reader feeds every newly recorded composition.
             assert!((crate::compose::shadow_lift() - percent as f32 * 0.03).abs() < 0.000001);
-            assert_eq!(menu.note, "SAVED. ON NOW");
+            assert_eq!(menu.note, "已保存并实时生效");
             let saved = std::fs::read_to_string(&file).unwrap();
             assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
         }
-        assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        assert!(menu.lines().iter().any(|line| line.contains("100% (最大)") && line.contains("实时")));
         menu.change_and_save(row, 1);
         assert_eq!(crate::compose::shadow_lift(), 0.0);
         assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
@@ -2512,7 +2696,7 @@ mod tests {
         menu.change_and_save(dlss, 1);
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
-        assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        assert_eq!(menu.note, "已保存（由 VICTORY.EXE 启动时生效）");
         // A later start may have no NVIDIA files. An unrelated F1 edit must merge with
         // the settings on disk, even if that launcher showed DLSS as off.
         menu.values[dlss] = "off".to_owned();
@@ -2543,10 +2727,10 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
         assert!(!text.contains(CONSOLE), "{text}");
 
-        // Every note fits the box and has its letters.
-        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
-            assert!(note.len() <= COLUMNS as usize, "{note}");
-            assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
+        // Every note fits the box and contains no control characters.
+        for note in [menu.note.as_str(), "已保存并实时生效", "已保存，将在下次启动生效", "未找到设置文件保存目录"] {
+            assert!(display_width(note) <= COLUMNS as usize, "{note}");
+            assert!(!note.chars().any(char::is_control), "{note}");
         }
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2558,12 +2742,34 @@ mod tests {
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
             for line in menu.lines() {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                for c in line.bytes() {
-                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+                assert!(display_width(&line) <= COLUMNS as usize, "too wide ({}): {line}", display_width(&line));
+                if let Some((left, right)) = line.split_once('\t') {
+                    assert!(display_width(left) <= 29, "label too wide ({}): {left}", display_width(left));
+                    assert!(30 + display_width(right) <= COLUMNS as usize, "value too wide ({}): {right}", display_width(right));
+                }
+                for c in line.chars() {
+                    assert!(!c.is_control() || c == '\t', "{line}: {c:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn painted_renders_chinese_with_gdi() {
+        let menu = blank_menu();
+        let lines = menu.lines();
+        let scale = 2;
+        let (width, height) = size(scale);
+        let pitch = (width * 4).next_multiple_of(256) as usize;
+        let bg = [0u8, 0, 0, 0xFF];
+        let fg = [0xFFu8, 0xFF, 0xFF, 0xFF];
+        let pixels = painted(&lines, scale, [&bg, &fg], pitch);
+        assert_eq!(pixels.len(), pitch * height as usize);
+        let lit_pixels = pixels
+            .chunks_exact(pitch)
+            .map(|row| row[..width as usize * 4].chunks_exact(4).filter(|px| px[1] > 64).count())
+            .sum::<usize>();
+        assert!(lit_pixels > 500, "expected rendered Chinese menu pixels, got {lit_pixels}");
     }
 
     #[test]
@@ -2577,7 +2783,7 @@ mod tests {
                 let lines = menu.lines();
                 assert_eq!(lines.len(), LINES as usize);
                 let n = lines.len();
-                assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
+                assert!(lines[n - 2].starts_with("* = 已修改") || lines[n - 2] == note, "{}", lines[n - 2]);
                 assert_eq!(lines[n - 1], REPO);
                 // What a preload costs, and what MFG Unlocker is, is said while it is picked, and only then.
                 let about = &lines[n - 5..n - 2];
@@ -2615,21 +2821,21 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
-        assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
-        assert_eq!(ACTIONS[CLEAR], "CLEAR SHADER CACHE (RESTARTS THE GAME)");
-        assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
-        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
-        assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
-        let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
+        assert_eq!(ACTIONS[PRELOAD], "预加载着色器 (重启游戏)");
+        assert!(display_width(CONFIRM_PRELOAD) <= COLUMNS as usize);
+        assert_eq!(ACTIONS[CLEAR], "清除着色器缓存 (重启游戏)");
+        assert_eq!(ACTIONS[RESET], "恢复启动器默认设置");
+        assert_eq!(ACTIONS[EXPORT], "导出存档 (至游戏目录 SAVES)");
+        assert_eq!(ACTIONS[IMPORT], "导入存档 (从 SAVES 列表选择)");
+        let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "导入失败：压缩包已损坏或非有效存档"];
         for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            assert!(display_width(line) <= COLUMNS as usize, "{line}");
+            assert!(!line.chars().any(char::is_control), "{line}");
         }
-        assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
-        assert!(ABOUT_FORCE_MFG.iter().all(|l| l.len() <= COLUMNS as usize && l.bytes().all(|c| glyph(c) != glyph(b'#'))));
+        assert!(ABOUT_MFG.iter().all(|l| display_width(l) <= COLUMNS as usize));
+        assert!(ABOUT_FORCE_MFG.iter().all(|l| display_width(l) <= COLUMNS as usize && !l.chars().any(char::is_control)));
         for line in ABOUT_NO_DLSS {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            assert!(display_width(line) <= COLUMNS as usize && !line.chars().any(char::is_control), "{line}");
         }
         // DLSS download instructions must not depend on the test process environment.
         let dlss = ITEMS.iter().position(|i| i.var == DLSS).expect("in the menu");
@@ -2652,14 +2858,14 @@ mod tests {
         // Frame generation turned on in a run started without it (no Streamline in tests): a
         // restart is required, and the menu says so; OFF needs no word.
         for line in ABOUT_FRAMEGEN_RESTART {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+            assert!(display_width(line) <= COLUMNS as usize && !line.chars().any(char::is_control), "{line}");
         }
         let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
         menu.at = fg;
         menu.values[fg] = "0".to_owned();
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
-        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        assert_eq!(menu.note, "需要重启游戏以启用帧生成");
         let lines = menu.lines();
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
         menu.change(fg, -1);
@@ -2676,13 +2882,13 @@ mod tests {
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
+        assert!(shown(&menu, "SERIES X 分辨率") && !shown(&menu, "SERIES S 分辨率"));
         // down from the console: the Series X line, never the hidden one
         menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
+        assert!(shown(&menu, "SERIES S 分辨率") && !shown(&menu, "SERIES X 分辨率"));
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
         // the size and DLSS's mode follow each other on Series S
@@ -2721,7 +2927,7 @@ mod tests {
         menu.at = s;
         assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
+            assert!(display_width(line) <= COLUMNS as usize && !line.chars().any(char::is_control), "{line}");
         }
     }
 
@@ -2736,8 +2942,8 @@ mod tests {
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
-        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
+        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "无法保存 BINDINGS.INI", "鼠标灵敏度：0.150"].map(str::to_owned).to_vec();
+        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("请按下键盘键或鼠标键：{l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
             let lines = menu.lines();
@@ -2747,9 +2953,9 @@ mod tests {
             fixed.extend(lines);
         }
         for line in fixed.iter().map(String::as_str).chain(ABOUT_BINDS) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            for c in line.bytes() {
-                assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+            assert!(display_width(line) <= COLUMNS as usize, "{line}");
+            for c in line.chars() {
+                assert!(!c.is_control() || c == '\t', "{line}: {c:?}");
             }
         }
     }
@@ -2822,8 +3028,8 @@ mod tests {
     #[test]
     fn vehicle_auto_center_zero_is_normalized_to_off() {
         let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
-        assert_eq!(shown_value(item, ""), "OFF");
-        assert_eq!(shown_value(item, "1"), "ON");
+        assert_eq!(shown_value(item, ""), "关");
+        assert_eq!(shown_value(item, "1"), "开");
         // SAFETY: isolated env var check inside menu unit tests.
         let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
@@ -2831,7 +3037,7 @@ mod tests {
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
-        assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        assert_eq!(shown_value(item, &menu.values[idx]), "关");
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
@@ -2851,8 +3057,8 @@ mod tests {
             assert_eq!(lines[lines.len() - 1], REPO);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK);
             for line in &lines {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
+                assert!(display_width(line) <= COLUMNS as usize, "{line}");
+                assert!(!line.chars().any(char::is_control), "{line}");
             }
             lines
         };
@@ -3064,14 +3270,15 @@ mod tests {
             menu.handle_left_click(hit_gt);
             assert_eq!(menu.values[dlss_idx], "quality");
 
-            // Wide-label setting (`VICTORY_ASYNC_SUBMIT`, `<` at col 40).
+            // Second setting (`VICTORY_ASYNC_SUBMIT`): click at `<` and to its right.
             let async_idx = ITEMS.iter().position(|i| i.var == "VICTORY_ASYNC_SUBMIT").unwrap();
             menu.at = async_idx;
             let (_, visible) = menu.visible_layout();
             let slot = visible.iter().position(|&r| r == async_idx).unwrap();
-            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, 40)));
+            let lt_col = 2 + display_width(ITEMS[async_idx].label).max(27) as u32 + 1;
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, lt_col)));
             assert_eq!(menu.values[async_idx], "1");
-            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, 45)));
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, lt_col + 5)));
             assert_eq!(menu.values[async_idx], "");
             assert!(file.exists());
         });
@@ -3095,13 +3302,13 @@ mod tests {
             let reset_slot = visible.iter().position(|&r| r == reset_row).unwrap();
             menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + reset_slot, 8)));
             assert!(!file.exists());
-            assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+            assert_eq!(menu.note, "已重置，下次启动恢复默认设置");
 
             // EXPORT runs export_save.
             let export_row = ITEMS.len() + EXPORT;
             let export_slot = visible.iter().position(|&r| r == export_row).unwrap();
             menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + export_slot, 8)));
-            assert_eq!(menu.note, "SAVE FOLDERS NOT KNOWN IN THIS START");
+            assert_eq!(menu.note, "本次启动未配置存档目录");
 
             // PRELOAD requires two clicks without leaving the row.
             let preload_row = ITEMS.len() + PRELOAD;
@@ -3112,7 +3319,7 @@ mod tests {
             assert!(!file.exists());
             // Second click confirms and saves (VICTORY_MENU_PLAY is unset in test).
             menu.handle_left_click(preload_hit);
-            assert_eq!(menu.note, "SAVED. START THE LAUNCHER AGAIN YOURSELF");
+            assert_eq!(menu.note, "已保存，请手动重新启动游戏");
 
             // IMPORT enters picking mode.
             let import_row = ITEMS.len() + IMPORT;
