@@ -133,6 +133,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Tracks consecutive zero-change GPU copybacks so repeatedly unmodified
+    /// ranges can skip redundant compare passes (`VICTORY_QUIET_BACK=0` disables).
+    quiet: crate::quiet::Quiet,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -1203,7 +1206,7 @@ fn card_late_windows() {
     let mut moved = Vec::new();
     let mut unused = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         for (key, old, shadow) in made {
             // Ours and the table's: nothing took it since.
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
@@ -6093,7 +6096,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         if map.is_empty() {
             return;
         }
@@ -6492,6 +6495,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            quiet: Default::default(),
             place: None,
             place_keep: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
@@ -6603,6 +6607,12 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Release);
         let len = len.min(self.left(address));
+        if self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
+        }
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
         }
@@ -6684,6 +6694,12 @@ impl Shadow {
             if !ranges.is_empty() {
                 self.written.store(true, Ordering::Release);
                 for (a, b) in ranges {
+                    if self.card.is_some() {
+                        let (from, to) = self.inside(a as usize, (b - a) as usize);
+                        if self.quiet.should_skip(from, to) {
+                            continue;
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
                     list.defer_gpu_write(self, a as usize, (b - a) as usize);
@@ -6692,9 +6708,29 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Release);
+        if self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Notes the result of comparing copy-local `[from, to)` after GPU execution.
+    pub(crate) fn note_quiet_compared(&self, from: usize, to: usize, changed_bytes: usize) {
+        self.quiet.note_compared(from, to, changed_bytes);
+    }
+
+    /// Notes the result of comparing title-address `[from, to)` after GPU execution.
+    pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
+        let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
+        self.quiet.note_compared(local_from, local_to, changed_bytes);
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -6941,6 +6977,7 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
         }
+        self.quiet.note_compared(from, to, written);
         written
     }
 
@@ -9362,6 +9399,96 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+/// Whether a thread also remembers what its asks for memory outside buffers
+/// found (`VICTORY_QUICK_FIND_WINDOWS=1`; off by default, and only on the
+/// deterministic 4 MiB grid without tails, grow, or take_longer).
+fn quick_windows() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("VICTORY_QUICK_FIND_WINDOWS") {
+        return on && !fine() && !grow() && !take_longer();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_FIND_WINDOWS").is_some_and(|v| v == "1"))
+        && !fine()
+        && !grow()
+        && !take_longer()
+}
+
+/// How often [`LOOSE`] was taken to lose or replace a window (before it is looked at).
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`LOOSE`] to take a window out of or replace one in. As [`buffers`]: the
+/// count goes up once the lock is held and before anything is looked at, so a
+/// thread that took an answer out of its memory and finds the count as it was
+/// has an answer from before the window was counted as held by nobody else.
+fn loose_taking() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// What a thread remembers of its asks: (address, bytes), the two counts
+/// they were answered at, and the answer, held weakly.
+struct WindowMemory<T>(Vec<(u64, u64, (u64, u64), std::sync::Weak<T>)>);
+
+impl<T> WindowMemory<T> {
+    const fn new() -> Self {
+        WindowMemory(Vec::new())
+    }
+
+    fn slot(address: u64, len: u64) -> usize {
+        let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> 54) as usize % FOUND_MOST
+    }
+
+    fn get(&self, address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<T>> {
+        let (a, n, at, answer) = self.0.get(Self::slot(address, len))?;
+        ((*a, *n, *at) == (address, len, counts)).then(|| answer.upgrade()).flatten()
+    }
+
+    fn put(&mut self, address: u64, len: u64, counts: (u64, u64), answer: &Arc<T>) {
+        if self.0.is_empty() {
+            self.0.resize_with(FOUND_MOST, || (0, 0, (0, 0), std::sync::Weak::new()));
+        }
+        self.0[Self::slot(address, len)] = (address, len, counts, Arc::downgrade(answer));
+    }
+}
+
+thread_local! {
+    /// The answers of [`lookup`] that were windows ([`quick_windows`]).
+    static FOUND_WINDOWS: std::cell::RefCell<WindowMemory<Shadow>> = const { std::cell::RefCell::new(WindowMemory::new()) };
+}
+
+/// The two counts: of [`BUFFERS`] and of [`LOOSE`].
+fn table_counts() -> (u64, u64) {
+    (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+
+/// What this thread remembers of an ask of memory outside buffers, if
+/// neither table changed since `counts` (read before the ask was looked at).
+fn found_window(address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<Shadow>> {
+    let shadow = FOUND_WINDOWS.with(|f| f.borrow().get(address, len, counts))?;
+    // As `found`: whoever takes a map to let a copy go that nobody holds
+    // finds it held now, or had counted before.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if table_counts() != counts {
+        return None;
+    }
+    // As `loose` notes an ask of a window it hands out.
+    note_ask(&shadow, address, address.saturating_add(len.max(1)), len <= 1);
+    Some(shadow)
+}
+
+/// `loose`, and a window it gives is remembered ([`quick_windows`]) at
+/// `counts`, which were read before the tables were looked at.
+fn loose_remembered(address: u64, len: u64, end: u64, any: bool, counts: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    let shadow = loose(address, end, len <= 1, any)?;
+    if let Some(counts) = counts.filter(|_| shadow.window) {
+        FOUND_WINDOWS.with(|f| f.borrow_mut().put(address, len, counts, &shadow));
+    }
+    Some(shadow)
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -9435,7 +9562,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     // Out of the tables, by the key the ask that made each copy used; a copy the tables hold
     // under another key is removed by identity.
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         for shadow in &gone {
             let key = (shadow.start, shadow.len);
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, shadow)) {
@@ -9653,7 +9780,7 @@ pub(crate) fn expected_root_cbv_scratch_len(address: u64) -> u64 {
 /// Removes a test-created loose window from [`LOOSE`].
 #[cfg(test)]
 pub(crate) fn remove_loose_for_test(start: u64, len: u64) {
-    LOOSE.write().unwrap_or_else(|e| e.into_inner()).remove(&(start, len));
+    loose_taking().remove(&(start, len));
 }
 
 /// Exposed window cell size (`4 MiB`) for isolated test address layout.
@@ -9673,11 +9800,22 @@ enum BufferHit {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    match lookup_buffer(address, len) {
+    let quick = quick_find();
+    if quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
+    // Read before either table is (a change since makes the answer old).
+    let counts = (quick && quick_windows()).then(table_counts);
+    if let Some(counts) = counts
+        && let Some(shadow) = found_window(address, len, counts)
+    {
+        return Some(shadow);
+    }
+    match lookup_buffer_inner(address, len, quick) {
         BufferHit::Found(shadow) => shadow,
         BufferHit::Miss => {
             let end = address.checked_add(len.max(1))?;
-            loose(address, end, len <= 1, any)
+            loose_remembered(address, len, end, any, counts)
         }
     }
 }
@@ -9687,6 +9825,10 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     if quick && let Some(shadow) = found(address, len) {
         return BufferHit::Found(Some(shadow));
     }
+    lookup_buffer_inner(address, len, quick)
+}
+
+fn lookup_buffer_inner(address: u64, len: u64, quick: bool) -> BufferHit {
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
@@ -10241,30 +10383,34 @@ pub(crate) fn heap_used(shadow: &Shadow) {
     }
 }
 
+/// An ask of `[address, end)` was answered with a window: it was used now,
+/// and what was asked of it is noted.
+fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    let was = shadow.used.load(Ordering::Relaxed);
+    if was != now {
+        shadow.used.store(now, Ordering::Relaxed);
+        if was >> 32 != now >> 32 {
+            shadow.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        let was = shadow.used.load(Ordering::Relaxed);
-        if was != now {
-            shadow.used.store(now, Ordering::Relaxed);
-            if was >> 32 != now >> 32 {
-                shadow.frames.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
@@ -12311,5 +12457,44 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod window_memory_tests {
+    use super::WindowMemory;
+    use std::sync::Arc;
+
+    #[test]
+    fn an_answer_is_given_back_only_at_the_counts_it_was_made_at() {
+        let mut memory = WindowMemory::<u32>::new();
+        let answer = Arc::new(7u32);
+        assert!(memory.get(0x1000, 64, (1, 1)).is_none(), "an empty memory answers nothing");
+        memory.put(0x1000, 64, (1, 1), &answer);
+        assert_eq!(memory.get(0x1000, 64, (1, 1)).as_deref(), Some(&7));
+        assert!(memory.get(0x1000, 64, (2, 1)).is_none());
+        assert!(memory.get(0x1000, 64, (1, 2)).is_none());
+        assert!(memory.get(0x1000, 65, (1, 1)).is_none());
+        assert!(memory.get(0x2000, 64, (1, 1)).is_none());
+    }
+
+    #[test]
+    fn a_copy_nothing_holds_any_more_is_not_given_back() {
+        let mut memory = WindowMemory::<u32>::new();
+        let answer = Arc::new(9u32);
+        memory.put(0x4000_0000, 1, (3, 3), &answer);
+        assert!(memory.get(0x4000_0000, 1, (3, 3)).is_some());
+        drop(answer);
+        assert!(memory.get(0x4000_0000, 1, (3, 3)).is_none(), "weakly held");
+    }
+
+    #[test]
+    fn a_newer_ask_in_the_same_slot_replaces_the_older() {
+        let mut memory = WindowMemory::<u32>::new();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        memory.put(0x1000, 8, (1, 1), &a);
+        memory.put(0x1000, 8, (2, 1), &b);
+        assert!(memory.get(0x1000, 8, (1, 1)).is_none());
+        assert_eq!(memory.get(0x1000, 8, (2, 1)).as_deref(), Some(&2));
     }
 }

@@ -612,11 +612,11 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, whether native GPU imports are safe, and
     /// a generation that distinguishes a recycled numeric handle.
-    sections: Vec<(usize, u64, bool, u64)>,
+    sections: BTreeMap<usize, (u64, bool, u64)>,
     next_generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    whole: BTreeMap<usize, usize>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -626,9 +626,9 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     identities: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
-    sections: Vec::new(),
+    sections: BTreeMap::new(),
     next_generation: 0,
-    whole: Vec::new(),
+    whole: BTreeMap::new(),
 });
 
 static VIEWS_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
@@ -657,13 +657,12 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
     let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: keep old views tied to their old
     // generation so they cannot inherit this section's eligibility.
-    v.whole.retain(|w| w.0 != section);
+    v.whole.remove(&section);
     v.next_generation = v.next_generation.wrapping_add(1).max(1);
     let generation = v.next_generation;
-    v.sections.push((section, bytes, native_importable, generation));
+    v.sections.insert(section, (bytes, native_importable, generation));
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -675,9 +674,8 @@ pub fn title_memory_section_gone(section: usize) {
     crate::port::section_gone(section);
     let whole = {
         let mut v = views_mut();
-        v.sections.retain(|s| s.0 != section);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        v.sections.remove(&section);
+        v.whole.remove(&section)
     };
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
@@ -695,12 +693,11 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         v.views.insert(at, (len, section, offset));
         let identity = v
             .sections
-            .iter()
-            .find(|s| s.0 == section)
-            .map(|s| SectionIdentity {
+            .get(&section)
+            .map(|&(_, native_importable, generation)| SectionIdentity {
                 handle: section,
-                generation: s.3,
-                native_importable: s.2,
+                generation,
+                native_importable,
             })
             .unwrap_or(SectionIdentity {
                 handle: section,
@@ -842,7 +839,7 @@ pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, 
         return None;
     }
     let section = section_id?;
-    let section_bytes = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
+    let section_bytes = v.sections.get(&section).map(|s| s.0)?;
     Some((section, section_bytes, pages))
 }
 
@@ -1023,9 +1020,9 @@ fn importable_stretch_in(v: &Views, at: usize, len: usize) -> Option<(usize, usi
     let identity = *v.identities.get(&first)?;
     let current = v
         .sections
-        .iter()
-        .find(|s| s.0 == section && s.3 == identity.generation)?;
-    if identity.handle != section || !identity.native_importable || !current.2 {
+        .get(&section)
+        .filter(|s| s.2 == identity.generation)?;
+    if identity.handle != section || !identity.native_importable || !current.1 {
         return None;
     }
     let stop = first.checked_add(bytes)?;
@@ -1091,7 +1088,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        v.whole.get(&section).map(|&base| (base, offset))
     };
     if let Some((base, offset)) = known {
         return (base != 0).then(|| base + offset as usize);
@@ -1100,17 +1097,17 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
+    let base = match v.whole.get(&section) {
+        Some(&base) => base,
         None => {
-            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let &(bytes, _, _) = v.sections.get(&section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
             if base == 0 {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
             }
-            v.whole.push((section, base));
+            v.whole.insert(section, base);
             base
         }
     };
@@ -1134,11 +1131,11 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
                 return None;
             }
             let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
+            if let Some(&whole) = v.whole.get(&section) {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
                 shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
+                return (whole != 0).then(|| (whole + offset as usize, shown));
             }
         }
         if asked || beside(page, K64).is_none() {
@@ -1717,7 +1714,14 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, native_importable, _) in &v.sections {
+    if v.sections.len() > 8 {
+        lines.push(format!(
+            "census, {} sections of {} MB in all; the first 8 follow",
+            v.sections.len(),
+            v.sections.values().map(|s| s.0).sum::<u64>() >> 20
+        ));
+    }
+    for &(bytes, native_importable, _) in v.sections.values().take(8) {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
