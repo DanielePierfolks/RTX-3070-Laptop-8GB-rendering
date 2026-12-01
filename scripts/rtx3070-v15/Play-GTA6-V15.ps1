@@ -19,10 +19,10 @@
     Profiles:
       - Native1080p     (default): Series S, Native 1080p, DLSS OFF, FrameGen OFF, VRS OFF (crispest).
       - Native1080pFast          : Series S, Native 1080p, DLSS OFF, FrameGen OFF, VRS Soft (+0.5-0.8 FPS).
-      - SmoothFG2X               : Series S, DLSS Balanced + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
-      - QualityFG2X              : Series S, DLSS Quality (720p native) + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
-      - Performance              : Series S, DLSS Performance + DLSS-G 2X (sm86), Room=88%, SoftMB=3600.
-      - FG3X                     : Series S, DLSS Balanced + FrameGen 3X Request (Ampere outputs 2X), Room=88%.
+      - SmoothFG2X               : Series S, DLSS Balanced + DLSS-G 2X (dlssg-sm86), Room=88%, SoftMB=3600.
+      - QualityFG2X              : Series S, DLSS Quality (720p native) + DLSS-G 2X (dlssg-sm86), Room=88%, SoftMB=3600.
+      - Performance              : Series S, DLSS Performance + DLSS-G 2X (dlssg-sm86), Room=88%, SoftMB=3600.
+      - FG3X                     : Series S, DLSS Balanced + DLSS-G 3X (dlssg-sm86 MaxGeneratedFrames=3), Room=88%.
       - SafeB6                   : Verified one-click rollback to V15-B6 CLEAN (release-v15b6 + cache-v15b6).
 
     Strict Guarantees:
@@ -44,6 +44,7 @@ $game = 'A:\GTA6 LEEK\GTA6.Xbox.v1.0.2.1-CYBERLEEK'
 $titleExe = Join-Path $game 'game_scarlett_master.exe'
 $streamlineDir = Join-Path $runtime 'nvidia-sdk\Streamline\bin\x64'
 $fidelityfxDir = Join-Path $runtime 'fidelityfx'
+$dlssgSource = Join-Path $runtime 'dlssg-sm86-0.4.2'
 $temporary = Join-Path $runtime 'tmp\win_temp'
 $data = Join-Path $runtime 'data'
 
@@ -326,6 +327,82 @@ if ($useDlss -and (Test-Path -LiteralPath (Join-Path $streamlineDir 'sl.interpos
     $environment.VICTORY_DLSS = '0'
     $environment.VICTORY_FRAMEGEN = '0'
     $environment.VICTORY_DLSSG_PROXY = '0'
+}
+
+# Manage RTX 30 series Ampere DLSS-G proxy (dlssg-sm86-0.4.2: version.dll + dlssg_sm86.ini + dlssg_sm86\)
+# Auto-install proxy files into $binDir when FrameGen is enabled, and toggle Enabled=1/0 so Native runs stay clean.
+$proxyDll = Join-Path $binDir 'version.dll'
+$proxyIni = Join-Path $binDir 'dlssg_sm86.ini'
+$proxyDir = Join-Path $binDir 'dlssg_sm86'
+$proxyBackend = Join-Path $proxyDir 'backend\sm86_backend.dll'
+$proxyKernels = Join-Path $proxyDir 'kernels\fg_kernels.dll'
+$proxyRuntime = Join-Path $proxyDir 'runtime\nvngx_dlssg.dll'
+
+if ($fgX -gt 0) {
+    if (Test-Path -LiteralPath $dlssgSource -PathType Container) {
+        $srcDll = Join-Path $dlssgSource 'version.dll'
+        if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf) -and (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
+            Copy-Item -LiteralPath $srcDll -Destination $proxyDll -Force
+        }
+        $srcSubdir = Join-Path $dlssgSource 'dlssg_sm86'
+        if ((-not (Test-Path -LiteralPath $proxyBackend -PathType Leaf) -or
+             -not (Test-Path -LiteralPath $proxyKernels -PathType Leaf) -or
+             -not (Test-Path -LiteralPath $proxyRuntime -PathType Leaf)) -and
+            (Test-Path -LiteralPath $srcSubdir -PathType Container)) {
+            Copy-Item -LiteralPath $srcSubdir -Destination $binDir -Recurse -Force
+        }
+    }
+    if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) {
+        Write-Warning "RTX 30 series DLSS-G proxy missing: $proxyDll (expected from $dlssgSource). DLSS FrameGen will be refused on RTX 30."
+    } else {
+        $iniEnabled = @"
+[General]
+Enabled=1
+
+[FrameGeneration]
+Engine=DLSS
+MaxGeneratedFrames=3
+
+[DLSSG]
+Optimized=1
+Preset=A
+
+[Logging]
+Level=2
+Directory=dlssg_sm86\logs
+
+[Runtime]
+Mode=Bundled
+
+[SuperResolution]
+Mode=Off
+"@
+        Set-Content -LiteralPath $proxyIni -Value $iniEnabled -Encoding Ascii
+    }
+} elseif (Test-Path -LiteralPath $proxyDll -PathType Leaf) {
+    $iniDisabled = @"
+[General]
+Enabled=0
+
+[FrameGeneration]
+Engine=DLSS
+MaxGeneratedFrames=3
+
+[DLSSG]
+Optimized=1
+Preset=A
+
+[Logging]
+Level=1
+Directory=dlssg_sm86\logs
+
+[Runtime]
+Mode=Bundled
+
+[SuperResolution]
+Mode=Off
+"@
+    Set-Content -LiteralPath $proxyIni -Value $iniDisabled -Encoding Ascii
 }
 
 if ($Benchmark) {

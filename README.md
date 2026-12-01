@@ -33,7 +33,7 @@
 | [`Play-GTA6-V15-QualityFG2X.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-QualityFG2X.cmd) | `QualityFG2X` | Series S、**DLSS 质量（720p 原生）+ 帧生成 2X** | `ROOM=88%` / `SOFT_MB=3600` / `FACE=128` | **高画质 + 高流畅度**，推荐日常推进剧情 |
 | [`Play-GTA6-V15-FG2X.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-FG2X.cmd) | `SmoothFG2X` | Series S、**DLSS 平衡 + 帧生成 2X** | `ROOM=88%` / `SOFT_MB=3600` / `FACE=128` | **画质与帧率均衡**（约 35–42+ 体感帧率） |
 | [`Play-GTA6-V15-Performance.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-Performance.cmd) | `Performance` | Series S、**DLSS 性能 + 帧生成 2X** | `ROOM=88%` / `SOFT_MB=3600` / `FACE=128` | **最高帧率**，复杂室外/城区场景最流畅 |
-| [`Play-GTA6-V15-FG3X.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡 + 帧生成 3X 请求** | `ROOM=88%` / `SOFT_MB=3600` / `FACE=128` | 实验性 3X 请求（Ampere 30 系默认实际输出 2X） |
+| [`Play-GTA6-V15-FG3X.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡 + DLSS-G 3X（SM86 `MaxGeneratedFrames=3`）** | `ROOM=88%` / `SOFT_MB=3600` / `FACE=128` | 高倍插帧模式（通过 `dlssg-sm86` 支持 2X/3X，最高 4X） |
 | [`Play-GTA6-V15-SafeB6.cmd`](scripts/rtx3070-v15/Play-GTA6-V15-SafeB6.cmd) | `SafeB6` | 回退至 **V15-B6 CLEAN** 稳定基线 | `ROOM=92%` / `SOFT_MB=3800` / `FACE=384` | 独立二进制与缓存一键安全回退 |
 
 > 如需在原生 1080p 下额外获得 `+0.5 ~ 0.8 FPS`（允许轻微 VRS 柔和着色），可命令行运行：  
@@ -95,7 +95,10 @@ cargo test -p victory-gpu --lib host::menu::tests
 ### 运行时依赖说明
 
 - **Windows 10 Agility SDK**：将 Microsoft `D3D12Core.dll`（1.618.3）放入 `victory.exe` 同级目录的 `D3D12\` 文件夹下（或通过 `Get-D3D12.cmd` / `victory.exe get-d3d12` 获取）。
-- **NVIDIA DLSS / 帧生成**：如需使用 `FG2X` / `QualityFG2X` / `Performance` 等帧生成模式，请通过 `Get-NVIDIA-DLSS.cmd` 下载官方 Streamline/DLSS 运行库；RTX 20/30 系支持 **AMD FSR 3 帧生成（2X）** 或通过第三方模组（如 `dlssg_sm86` / MFG Unlocker）启用 DLSS 帧生成。
+- **NVIDIA DLSS / 帧生成（RTX 30 系 Ampere 专属说明）**：
+  - 如需使用 `QualityFG2X` / `FG2X` / `Performance` / `FG3X` 等帧生成模式，请先通过 `Get-NVIDIA-DLSS.cmd` 下载官方 Streamline/DLSS 运行库至 `VIctory-runtime\nvidia-sdk\Streamline\bin\x64`。
+  - NVIDIA 官方默认将 DLSS-G 限制在 RTX 40/50 系；在 **RTX 3070 Laptop（Ampere SM86）** 上启用 DLSS 帧生成（2X / 3X / 最高 4X），需在本地 `VIctory-runtime\dlssg-sm86-0.4.2\` 放置 `dlssg-sm86`（`version.dll` + `dlssg_sm86\`）。[`Play-GTA6-V15.ps1`](scripts/rtx3070-v15/Play-GTA6-V15.ps1) 会自动将其部署至 `release-v15b8\` 并在帧生成模式下写入 `dlssg_sm86.ini`（`Enabled=1`）、原生模式下自动切换为 `Enabled=0` 保持零代理开销。
+  - 也可选择 **AMD FSR 3 帧生成（2X）** 或第三方模组（如 MFG Unlocker）。
 
 ---
 

@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title GTA VI - VIctory V15-B8 FINAL2 (DLSS Balanced + FrameGen 3X Request)
+title GTA VI - VIctory V15-B8 FINAL2 (DLSS Balanced + DLSS-G 3X)
 
 set "PWSH=pwsh.exe"
 where pwsh.exe >nul 2>&1
@@ -16,8 +16,8 @@ if errorlevel 1 (
 )
 
 echo ========================================================================
-echo   GTA VI ^(VIctory V15-B8 FINAL2^) - DLSS Balanced + FrameGen 3X Request
-echo   Note: Ampere dlssg_sm86 outputs 2X ^(1:1^) ^| Room 88%% ^| cache-v15b8-final
+echo   GTA VI ^(VIctory V15-B8 FINAL2^) - DLSS Balanced + DLSS-G 3X ^(SM86^)
+echo   dlssg-sm86 0.4.2 ^(MaxGeneratedFrames=3, up to 4X^) ^| Room 88%% ^| cache-v15b8-final
 echo ========================================================================
 "%PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Play-GTA6-V15.ps1" -Profile FG3X %*
 if errorlevel 1 (
