@@ -1494,6 +1494,26 @@ fn reset_error(part: &str, error: &windows::core::Error) -> String {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// Video memory left free for DLSS Frame Generation when `VICTORY_FRAMEGEN=1`
+/// and no explicit `VICTORY_VRAM_BUDGET_MB` is set: `VICTORY_FRAMEGEN_RESERVE_MB`
+/// (in MiB; `0` disables; unset defaults to 1/16 of DXGI budget clamped to 256..=512 MiB).
+fn framegen_vram_reserve(own_budget: u64) -> u64 {
+    if !std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1") {
+        return 0;
+    }
+    static EXPLICIT: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_FRAMEGEN_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.min(4096) << 20)
+    });
+    match explicit {
+        Some(bytes) => bytes,
+        None => (own_budget / 16).clamp(256 << 20, 512 << 20),
+    }
+}
+
 /// The most of the card's memory taken as this process's budget, in bytes, whatever the system
 /// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
 /// texture queue's line, the card copies of title buffers and what is kept for render targets
@@ -2277,6 +2297,11 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Fresh closed empty list substituted if `list.Close()` fails (D3D12 marks a
+    /// failed command list terminally broken so `Reset()` on it always returns
+    /// `E_INVALIDARG`). Never recycled back to `IDLE`.
+    fallback_closed: Mutex<Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
+    broken: std::sync::atomic::AtomicBool,
     /// The same list as `ID3D12GraphicsCommandList6`, asked once when it was
     /// made (`DispatchMesh` would otherwise `QueryInterface` on every call).
     list6: Option<ID3D12GraphicsCommandList6>,
@@ -8068,6 +8093,8 @@ impl Host {
                 list6: list.cast::<ID3D12GraphicsCommandList6>().ok(),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
+                fallback_closed: Mutex::new(None),
+                broken: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -9840,7 +9867,9 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            if let Some(exec) = list.executable_list() {
+                self.queue.ExecuteCommandLists(&[Some(exec)]);
+            }
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
@@ -10593,7 +10622,7 @@ impl Host {
             {
                 lists.push(Some(prelude));
             }
-            lists.push(list.list.cast().ok());
+            lists.push(list.executable_list());
         }
         batch.fill();
         next("submit: the last refreshes");
@@ -11420,11 +11449,29 @@ impl HostList {
         }
     }
 
+    /// Whether `list.Close()` failed and this `HostList` holds a fresh closed
+    /// fallback list instead of its original native command list.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
+    /// The closed `ID3D12CommandList` ready for `ExecuteCommandLists`: the
+    /// fresh empty fallback if `close_refused` fired, else `self.list`.
+    pub(crate) fn executable_list(&self) -> Option<ID3D12CommandList> {
+        if self.is_broken() {
+            let guard = self.fallback_closed.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|(_, l)| l.cast().ok())
+        } else {
+            self.list.cast().ok()
+        }
+    }
+
     /// A list that would not close (the host refused a command recorded into
-    /// it): its frame's work in it is given up and the list closes empty, so
-    /// that one bad command costs a glitch, not the run. After the device went
-    /// or a number of refusals (`CLOSE_REFUSALS_KEPT`: the same fault again and
-    /// again is not a glitch) it ends the run as before.
+    /// it): D3D12 leaves a failed graphics list terminally broken so calling
+    /// `Reset()` on it returns `E_INVALIDARG`. Drop its deferred work and
+    /// substitute a fresh empty closed `(allocator, list)` pair so one bad
+    /// command costs a glitch rather than crashing the run; the broken
+    /// `HostList` is discarded instead of recycled.
     fn close_refused(&self, error: &windows::core::Error) {
         const CLOSE_REFUSALS_KEPT: u64 = 1000;
         static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -11443,14 +11490,47 @@ impl HostList {
                 %error,
                 times,
                 debug_layer = said,
-                "a host command list did not close: its commands are dropped and it closes empty"
+                "a host command list did not close: substituting a fresh empty closed list"
             );
         }
-        self.reset();
-        // SAFETY: our list, open and empty after the reset.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!("a host command list did not close empty either ({e})"));
+        if let Some((_, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            coming.wait();
         }
+        self.holding.store(false, Ordering::Relaxed);
+        self.has_placed.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        self.has_twins.store(false, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
+        crate::streamline::discard_pending(self.take_upscale());
+        *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.deferred().clear();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.give_prelude();
+        self.recycle_read_backs();
+        let Some(host) = host else {
+            fail(format_args!("a host command list did not close and no host exists ({error})"));
+        };
+        // SAFETY: creating and immediately closing a brand-new empty DIRECT list.
+        let replacement = unsafe {
+            let alloc: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap_or_else(|e| fail(format_args!("fallback command allocator failed ({e})")));
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap_or_else(|e| fail(format_args!("fallback command list failed ({e})")));
+            if let Err(e) = list.Close() {
+                fail(format_args!("a fresh empty fallback host command list did not close ({e})"));
+            }
+            (alloc, list)
+        };
+        *self.fallback_closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(replacement);
+        self.broken.store(true, Ordering::Release);
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -11522,7 +11602,10 @@ impl HostList {
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
-        let _ = unsafe { self.list.Close() };
+        if let Err(e) = unsafe { self.list.Close() } {
+            tracing::warn!(%e, "a left-open host command list did not close before reset");
+            self.broken.store(true, Ordering::Release);
+        }
         false
     }
 
@@ -18266,8 +18349,11 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (`VICTORY_VRAM_BUDGET_MB`: explicit cap; otherwise subtract FrameGen headroom when active)
+        let budget = match vram_budget_cap() {
+            Some(cap) => own.Budget.min(cap),
+            None => own.Budget.saturating_sub(framegen_vram_reserve(own.Budget)),
+        };
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

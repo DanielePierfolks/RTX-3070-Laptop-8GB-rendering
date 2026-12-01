@@ -1063,13 +1063,13 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             None => return false,
         }
     };
-    SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     crate::resource::want_level(view, 0);
     let (Some(to), Some(from), Some(host)) =
         (crate::resource::host_resource(view), crate::resource::host_resource(source), host())
     else {
+        // Keep the seed pending until both host copies exist.
         return false;
     };
     // SAFETY: live textures.
@@ -1081,8 +1081,12 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     // source's level of that is title level - its base.
     let base = |r: This| crate::resource::made_copy(r).map_or(0, |c| c.base);
     let (base_to, base_from) = (base(view), base(source));
-    let Some(shift) = base_to.checked_sub(base_from) else { return false };
+    let Some(shift) = base_to.checked_sub(base_from) else {
+        SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
+        return false;
+    };
     if levels_to + shift > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+        SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
         return false;
     }
     let mut parts = Vec::new();
@@ -1099,6 +1103,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             }
             let (fa, fb) = (a.Footprint, b.Footprint);
             if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
+                SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
                 return false;
             }
             at = at.next_multiple_of(512);
@@ -1108,7 +1113,12 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    let Some(buffer) = host.uav_buffer(at.max(512)) else {
+        // Transient buffer allocation failure: keep the seed retryable on a later use.
+        return false;
+    };
+    // Remove only once validated and the staging buffer is ready to record the copy.
+    SEEDS.write().unwrap_or_else(|e| e.into_inner()).as_mut().map(|seeds| seeds.remove(&(view as usize)));
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);

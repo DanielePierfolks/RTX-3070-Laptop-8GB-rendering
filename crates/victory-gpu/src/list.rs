@@ -482,8 +482,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if host.is_broken() || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude and read-backs serve another list.
+            // Broken lists are dropped instead of reset/recycled.
             host.give_prelude();
             host.recycle_read_backs();
             continue;
@@ -991,6 +992,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Replace a broken host list (whose `Close()` failed) with a fresh one
+        // instead of calling `Reset()` on the terminally invalid D3D12 list.
+        if list.host.as_ref().is_some_and(|h| h.is_broken()) {
+            list.host = None;
+        }
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
         if list.host.is_none()

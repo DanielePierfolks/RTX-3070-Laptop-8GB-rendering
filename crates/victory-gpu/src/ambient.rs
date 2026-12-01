@@ -362,6 +362,15 @@ float3 seen(int2 p, float2 size) {
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
+float finite_nonneg(float x) {
+    uint bits = asuint(x);
+    return ((bits & 0x7f800000u) == 0x7f800000u || x < 0.0) ? 0.0 : x;
+}
+
+float3 finite_nonneg3(float3 v) {
+    return float3(finite_nonneg(v.r), finite_nonneg(v.g), finite_nonneg(v.b));
+}
+
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
@@ -372,9 +381,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        float3 c = finite_nonneg3(radiance[p]);
         // Lamps and glints count, but not for everything.
+#ifdef CLEAN
+        c = min(c, float3(30.0, 30.0, 30.0));
+#endif
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -397,7 +408,11 @@ void mean(uint gi : SV_GroupIndex) {
     if (gi == 0) {
         float4 was = cells[CELLS];
         float3 now = g_mean[0] / CELLS;
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+        float3 updated = was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
+#ifdef CLEAN
+        updated = min(updated, 2.0);
+#endif
+        cells[CELLS] = float4(updated, 1.0);
     }
 }
 #endif
@@ -473,12 +488,21 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 seen_there = finite_nonneg3(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w));
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
+    float cap = air * lerp(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), dot(seen_there, LUMA), far);
+#ifdef CLEAN
+    cap = min(cap, 0.5);
+#endif
+    float3 raw = scattered[at];
+    bool bad = any((asuint(raw) & 0x7f800000u) == 0x7f800000u) || any(raw < 0.0);
+    float3 c = bad ? finite_nonneg3(raw) : raw;
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) {
+        scattered[at] = c * (cap / max(has, 1e-6));
+    } else if (bad) {
+        scattered[at] = c;
+    }
 }
 #endif
 
@@ -529,9 +553,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    found = finite_nonneg3(found);
+    float3 was = finite_nonneg3(reflected[at.xy]);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -559,9 +582,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
         found = lerp(seen_there, found, 0.2);
     }
     found *= level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    found = finite_nonneg3(found);
+    float3 was = finite_nonneg3(reflected[at.xy]);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -670,7 +692,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
+#ifdef CLEAN
+    // Without ray tracing, stale probe tiles stay on near indoor surfaces and faces
+    // through `max(was, found)`; take the estimate up close and blend `was` back in
+    // past 100 m (fully by 250 m) for outdoor sky light (`VICTORY_AMBIENT_CLEAN=1`).
+    float sky = saturate((c.z - 100.0) / 150.0);
+    float3 now = lerp(found * least, max(was, found * least), sky);
+#else
     float3 now = max(was, found * least);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -718,10 +748,20 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// Opt-in near-surface indoor probe fix & lamp/cell/air clamps (`VICTORY_AMBIENT_CLEAN=1`).
+fn clean() -> &'static str {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1")) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1239,9 +1279,10 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
-            assert!(code.is_ok(), "{part}: {:?}", code.err());
+            for extra in ["", "#define CLEAN\n"] {
+                let code = crate::host::compile(&format!("#define {part}\n{extra}{SOURCE}"), entry, s!("cs_5_1"));
+                assert!(code.is_ok(), "{part} ({extra:?}): {:?}", code.err());
+            }
         }
     }
 

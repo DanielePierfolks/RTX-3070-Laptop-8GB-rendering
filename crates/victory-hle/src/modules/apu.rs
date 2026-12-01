@@ -223,11 +223,23 @@ struct Pool {
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| {
+        let priority = std::env::var("VICTORY_APU_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(0, |p| p.clamp(-2, 2));
+        tracing::info!(priority, threads = THREADS, "APU Opus decoder: pool (VICTORY_APU_PRIORITY)");
         for i in 0..THREADS {
-            let started = std::thread::Builder::new().name(format!("victory-apu-{i}")).spawn(|| {
-                // Normal priority so Opus decoding never preempts GPU submission threads.
+            let started = std::thread::Builder::new().name(format!("victory-apu-{i}")).spawn(move || {
+                // Configurable priority (`VICTORY_APU_PRIORITY`, default 0; set 1 to match
+                // GPU helpers on 8-core CPUs and prevent Opus audio starvation).
                 // SAFETY: the calling thread's own priority.
-                unsafe { SetThreadPriority(GetCurrentThread(), 0) };
+                let ok = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                if ok == 0 {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(priority, "APU Opus worker failed to set thread priority");
+                    }
+                }
                 loop {
                     let (shared, stream) = {
                         let pool = pool();

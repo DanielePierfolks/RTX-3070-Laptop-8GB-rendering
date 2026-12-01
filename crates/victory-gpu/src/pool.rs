@@ -109,6 +109,8 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
         (0, 0)
     } else if pressure || host_low {
         (1, 1)
+    } else if crate::residency::limited_host_ram() {
+        (2.min(texture_limit.min(STAGING_KEPT)), BUFFERS_KEPT)
     } else {
         (texture_limit.min(STAGING_KEPT), BUFFERS_KEPT)
     }

@@ -2477,7 +2477,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
+    if floor_allows_room(filled, floor, memory) {
         return true;
     }
     match memory {
@@ -2541,6 +2541,25 @@ fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
 #[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
+
+/// The reserve floor may admit textures only while DXGI local usage still has
+/// headroom below `budget - REAL_MARGIN`, preventing floor bypasses from pushing
+/// 8 GiB cards past their DXGI budget.
+#[cfg(any(windows, test))]
+fn floor_allows_room(filled: u64, floor: u64, memory: Option<[u64; 4]>) -> bool {
+    filled < floor && memory.is_none_or(|[budget, used, ..]| used < budget.saturating_sub(REAL_MARGIN))
+}
+
+/// Combines the configured soft cap (`VICTORY_TEXTURE_SOFT_MB`) and the dynamic
+/// VRAM reserve cap (`VICTORY_TEXTURE_KEEP_FREE_MB`) by taking their minimum, so
+/// setting a static soft cap never disables dynamic reclaim when DXGI usage climbs.
+#[cfg(any(windows, test))]
+fn combine_texture_caps(configured: Option<u64>, dynamic: Option<u64>) -> Option<u64> {
+    match (configured, dynamic) {
+        (Some(c), Some(d)) => Some(c.min(d)),
+        (c, d) => c.or(d),
+    }
+}
 
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
@@ -3462,9 +3481,10 @@ pub(crate) fn let_go_idle() {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
-    // Past the soft budget the copies idle for a while go down to it, as on
-    // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+    // Past the soft budget or dynamic VRAM reserve cap, idle copies go down to
+    // whichever ceiling is tighter (`min(configured, dynamic)`), so an explicit
+    // `VICTORY_TEXTURE_SOFT_MB` never disables budget-reactive VRAM reclaim.
+    let (idle_ms, most) = match combine_texture_caps(soft_budget(), dynamic_texture_cap(memory)) {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));
@@ -9342,6 +9362,27 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!same_extent((1024, 1024), 0, (128, 128), 0), "the refused copy");
         assert!(same_extent((1024, 512), 10, (128, 64), 7), "both 1x1");
         assert!(!same_extent((1024, 1024), 3, (256, 256), 0));
+    }
+
+    #[test]
+    fn v16_floor_and_cap_respect_vram_budget() {
+        let budget = 7200u64 << 20;
+        let floor = 2560u64 << 20;
+        // Under budget with >256 MiB headroom: floor admits.
+        assert!(floor_allows_room(2000 << 20, floor, Some([budget, 6000 << 20, 0, 0])));
+        // Over or within REAL_MARGIN (256 MiB) of budget: floor must NOT bypass DXGI cap.
+        assert!(!floor_allows_room(2527 << 20, floor, Some([budget, 8004 << 20, 0, 0])));
+        assert!(!floor_allows_room(2000 << 20, floor, Some([budget, budget - REAL_MARGIN, 0, 0])));
+        // Dynamic cap tighter than configured soft cap must win.
+        assert_eq!(
+            combine_texture_caps(Some(3600 << 20), Some(1800 << 20)),
+            Some(1800 << 20)
+        );
+        assert_eq!(
+            combine_texture_caps(Some(1500 << 20), Some(2800 << 20)),
+            Some(1500 << 20)
+        );
+        assert_eq!(combine_texture_caps(None, Some(2200 << 20)), Some(2200 << 20));
     }
 
     #[cfg(windows)]

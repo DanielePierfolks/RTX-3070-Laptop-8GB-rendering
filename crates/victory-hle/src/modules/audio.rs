@@ -664,16 +664,30 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
+    /// Fills every enabled context's output in round-robin turns (at most 2 blocks per
+    /// voice per turn) so one looping voice cannot hold its lock across a full ring and
+    /// starve `advance_read` or other active voices.
     fn pump(&self) {
+        const BLOCKS_PER_TURN: usize = 2;
+        const MAX_ROUNDS: usize = 16;
         let start = Instant::now();
-        let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
+        let mut active = 0usize;
+        for round in 0..MAX_ROUNDS {
+            let mut progressed = false;
+            for index in 0..self.voices.len() as u32 {
+                if let (Some(context), Some(voice)) =
+                    (self.context(index), &mut *lock(&self.voices[index as usize]))
+                {
+                    if round == 0 {
+                        active += 1;
+                    }
+                    if pump_voice(context, voice, BLOCKS_PER_TURN) {
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
         let took = start.elapsed();
@@ -683,12 +697,13 @@ impl Xma {
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+fn pump_voice(context: Context, voice: &mut Voice, max_blocks: usize) -> bool {
     let size = context.field(0, 22, 5);
     if size == 0 {
-        return;
+        return false;
     }
-    while context.field(1, 31, 1) == 1 {
+    let mut produced = 0usize;
+    while produced < max_blocks && context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
         // padded tail. Limit empty steps so a broken looping voice cannot hold
@@ -699,14 +714,14 @@ fn pump(context: Context, voice: &mut Voice) {
             }
         }
         if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
-            return;
+            return produced > 0;
         }
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
+            return produced > 0;
         };
         for pair in out.as_chunks_mut::<2>().0 {
             let sample = voice.pcm.pop_front().unwrap_or(0);
@@ -714,6 +729,7 @@ fn pump(context: Context, voice: &mut Voice) {
             pair.copy_from_slice(&sample.to_le_bytes());
         }
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+        produced += 1;
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
         // The read block is the title's: taken modulo the ring like the
@@ -725,6 +741,7 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+    produced > 0
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false

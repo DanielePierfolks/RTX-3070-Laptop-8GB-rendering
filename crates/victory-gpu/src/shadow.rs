@@ -9832,140 +9832,131 @@ fn lookup_buffer_inner(address: u64, len: u64, quick: bool) -> BufferHit {
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
-    {
+    let (key, entry_end) = {
         let state = buffers_read();
-        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
+        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k).map(|e| (k, e))) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
-            Some(_) => {}
+            Some((k, e)) => (k, e.end),
             None => {
                 return BufferHit::Miss;
             }
         }
-    }
-    let mut state = buffers();
-    let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
-        return BufferHit::Miss;
     };
-    let Some(entry) = state.map.get_mut(&key) else {
-        return BufferHit::Found(None);
-    };
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
-        // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar(len)
-            && is_write_combined(key.0, len)
-            && let Some((buffer, data)) = wc_mapped_for(size)
-        {
-            crate::host::name(&buffer, || {
-                format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
-            });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-            shadow.mapped = true;
-            *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(Arc::new(shadow));
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        let admission = card_admission(size, len);
-        // The copies the policy refuses a device-local side are the ones that would stay in
-        // system memory: place them over the title's own backing instead, when it can be opened
-        // (`crate::inplace::place_fallback`; off by default, the mirror as the fallback).
-        if admission.is_err()
-            && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
-        {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        let Some((buffer, data, cpu)) = buffer_sides(size, |s| card_for(s, len), card_release) else {
-            return BufferHit::Found(None);
-        };
-        let card = cpu.map(|(staging, reserved_bytes)| {
-            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            if let Some(cpu) = staging.shared() {
-                crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
-            }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
-            Card {
-                staging,
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size,
-                reserved_bytes,
-                arena: Arena::No,
-            }
+    // Build the host buffer OUTSIDE `BUFFERS.write()` so D3D12 resource creation
+    // and residency waits never stall concurrent command translator threads reading
+    // `BUFFERS`. If another thread races and installs first, drop our unused copy
+    // cleanly outside the lock.
+    let buf_len = entry_end - key.0;
+    let size = buf_len.next_multiple_of(1 << 16);
+    let big = cards() && (size >= card_limits().0 || card_all());
+    let (made, is_placed): (Arc<Shadow>, bool) = if let Some(placed) = crate::port::place_for(key.0, buf_len, false) {
+        (Arc::new(Shadow::placed(placed, key.0, buf_len, false)), true)
+    } else if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
+        (Arc::new(Shadow::placed(placed, key.0, buf_len, false)), true)
+    } else if wc_bar(buf_len)
+        && is_write_combined(key.0, buf_len)
+        && let Some((buffer, data)) = wc_mapped_for(size)
+    {
+        crate::host::name(&buffer, || {
+            format!("title buffer {:#x}+{buf_len:#x} mapped on the card", key.0)
         });
-        if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len = buf_len,
+            "a write-combined buffer's host copy is in card memory the CPU maps"
+        );
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
+        shadow.mapped = true;
+        *shadow.wc.get_mut() = 2;
+        (Arc::new(shadow), false)
+    } else {
+        let admission = card_admission(size, buf_len);
+        if admission.is_err()
+            && let Some(placed) = crate::inplace::place_fallback(key.0, buf_len, false)
+        {
+            (Arc::new(Shadow::placed(placed, key.0, buf_len, false)), true)
         } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+            let Some((buffer, data, cpu)) = buffer_sides(size, |s| card_for(s, buf_len), card_release) else {
+                return BufferHit::Found(None);
+            };
+            let card = cpu.map(|(staging, reserved_bytes)| {
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x} on the card", key.0));
+                if let Some(cpu) = staging.shared() {
+                    crate::host::name(cpu, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
+                }
+                tracing::info!(start = format_args!("{:#x}", key.0), len = buf_len, "a buffer's host copy is in the card's memory");
+                Card {
+                    staging,
+                    before: std::sync::OnceLock::new(),
+                    before_lock: Mutex::new(()),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    me: std::sync::OnceLock::new(),
+                    size,
+                    reserved_bytes,
+                    arena: Arena::No,
+                }
+            });
+            if card.is_none() {
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
+            }
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            if buf_len >= 16 << 20 {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len = buf_len,
+                    "large buffer copied to the host"
+                );
+            } else {
+                tracing::debug!(
+                    start = format_args!("{:#x}", key.0),
+                    len = buf_len,
+                    "buffer copied to the host"
+                );
+            }
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
+            shadow.card = card;
+            if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
+                shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
+                crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+            }
+            (Arc::new(shadow), false)
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
-            shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
-            crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+    };
+    let (winner, won, loser) = {
+        let mut state = buffers();
+        let Some(entry) = state.map.get_mut(&key) else {
+            drop(state);
+            drop(made);
+            return BufferHit::Miss;
+        };
+        if let Some(existing) = &entry.shadow {
+            (existing.clone(), false, Some(made))
+        } else {
+            entry.shadow = Some(made.clone());
+            (made, true, None)
         }
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            carded(&shadow);
+    };
+    drop(loser);
+    if won {
+        if is_placed {
+            remember_placed(&winner);
+        } else if winner.card.is_some() {
+            carded(&winner);
         }
-        entry.shadow = Some(shadow);
     }
-    BufferHit::Found(entry.shadow.clone())
+    BufferHit::Found(Some(winner))
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

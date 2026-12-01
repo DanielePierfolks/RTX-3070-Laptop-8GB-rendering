@@ -53,6 +53,7 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+pub mod ds_hold;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
@@ -340,6 +341,8 @@ pub use watch::{
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,
 };
+
+pub use ds_hold::{enabled as ds_hold_enabled, register as title_memory_write_pending};
 
 #[doc(hidden)]
 pub use watch::set_range_lock;
