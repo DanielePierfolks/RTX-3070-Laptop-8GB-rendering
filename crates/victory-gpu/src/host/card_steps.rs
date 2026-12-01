@@ -1129,7 +1129,10 @@ fn record_gathered(
             .map(|c| c.0)
             .filter(|&key| {
                 reads.iter().filter(|r| r.0.as_raw() as usize == key).all(|&(_, offset, at, len)| {
-                    (offset | at | len) % 4 == 0 && offset + len <= u64::from(u32::MAX) && at + len <= u64::from(u32::MAX)
+                    (offset | at | len) % 4 == 0
+                        && len <= u64::from(u32::MAX) - 256
+                        && offset + len <= u64::from(u32::MAX)
+                        && at + len <= u64::from(u32::MAX)
                 })
             })
     } else {
@@ -1194,7 +1197,30 @@ fn record_gathered(
     list.keep(root);
     list.keep(pso);
     let rest: Vec<(&ID3D12Resource, u64, u64, u64)> = reads.iter().filter(|r| r.0.as_raw() as usize != key).copied().collect();
-    record(None, &list.list, between, &rest, writes);
+    if !rest.is_empty() {
+        record(None, &list.list, between, &rest, writes);
+    } else if !writes.is_empty() {
+        let mut dests: Vec<&ID3D12Resource> = Vec::new();
+        for &(buffer, ..) in writes {
+            if !dests.iter().any(|d| d.as_raw() == buffer.as_raw()) {
+                dests.push(buffer);
+            }
+        }
+        let done: Vec<D3D12_RESOURCE_BARRIER> = dests
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, common))
+            .collect();
+        // SAFETY: `between` is already in `constants` (`COPY_SOURCE | VERTEX_AND_CONSTANT_BUFFER`),
+        // and destination buffers start in `COMMON` and promote to `COPY_DEST` on first write.
+        unsafe {
+            for &(buffer, offset, at, len) in writes {
+                l.CopyBufferRegion(buffer, offset, between, at, len);
+            }
+            if !done.is_empty() {
+                crate::barstat::rb(l, &done);
+            }
+        }
+    }
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`

@@ -3565,11 +3565,19 @@ fn sync_flags_need_uav(flags: u32) -> bool {
 
 /// Masks a title `D3D12_BARRIER_SYNC` bitfield to valid non-split PC sync bits,
 /// falling back to `SYNC_ALL (1)` if unknown bits remain or the result is empty.
+/// When hardware ray tracing is off, console RT sync bits (`RAYTRACING`,
+/// `EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO`, `BUILD_RAYTRACING_AS`,
+/// `COPY_RAYTRACING_AS`) are widened to `SYNC_ALL_SHADING` because software-RT
+/// passes run as regular compute/pixel shaders.
 fn safe_sync(bits: u32) -> u32 {
     const KNOWN: u32 = 0x0180_FFFF;
+    const RT_SYNC: u32 = 0x0180_4100;
+    const ALL_SHADING: u32 = 0x200;
     let masked = bits & KNOWN;
     if masked == 0 || (bits & !KNOWN & !0x8000_0000) != 0 {
         1
+    } else if !crate::hwrt::requested() && (masked & RT_SYNC) != 0 {
+        (masked & !RT_SYNC) | ALL_SHADING
     } else {
         masked
     }

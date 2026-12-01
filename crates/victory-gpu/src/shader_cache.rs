@@ -232,6 +232,11 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
             }
         }
+        // Mesh amplification stage (`VICTORY_MESH_AMPLIFY=1`): mesh shaders declare a
+        // 4-byte payload. Keyed only when active so default caches stay untouched.
+        if victory_shader::emit::mesh_payload() != 0 {
+            bytes.extend_from_slice(b"VICTORY_MESH_AMPLIFY=1\0");
+        }
         // Opt-in local-wave overrides (`VICTORY_WAVE_FORCE_LOCAL`): keyed only
         // when non-empty so default caches keep their key.
         let forced_local = force_local_waves_list();
@@ -1128,6 +1133,8 @@ mod tests {
             "VICTORY_HW_RT_LIFT",
             // Keyed via shader_opt() bitmask in translation_fingerprint().
             "VICTORY_HOIST_LOADS",
+            // Keyed only when active (`mesh_payload() != 0`), like VICTORY_EARLY_DEPTH.
+            "VICTORY_MESH_AMPLIFY",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

@@ -5133,6 +5133,11 @@ fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
+    if page_ask()
+        && let Some((PAGE_READONLY | PAGE_READWRITE, true)) = page_protection(at)
+    {
+        return true;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -5706,8 +5711,43 @@ pub(crate) fn install() {
     });
 }
 
+/// Whether a fault asks Windows about its one page before asking about the
+/// region around it (`VICTORY_PAGE_ASK=0`: `VirtualQuery` only).
+fn page_ask() -> bool {
+    crate::toggled!("VICTORY_PAGE_ASK")
+}
+
+/// Protection and shareability of the single resident page containing `at` via
+/// `K32QueryWorkingSetEx`; `None` if the page is not resident (caller falls
+/// back to `VirtualQuery`).
+fn page_protection(at: usize) -> Option<(u32, bool)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain zeroed POD struct with target address set.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: current process handle and single struct of its exact size.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32)
+    } != 0;
+    // SAFETY: `Flags` is valid for every union variant.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    (ok && flags & 1 != 0).then(|| (((flags >> 4) & 0x7ff) as u32, (flags >> 15) & 1 != 0))
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    if page_ask()
+        && let Some((protection, _)) = page_protection(at)
+    {
+        return protection == PAGE_READWRITE;
+    }
+    writable_region(at)
+}
+
+/// [`writable`], by the region `at` lies in.
+fn writable_region(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };

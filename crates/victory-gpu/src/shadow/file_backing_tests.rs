@@ -79,7 +79,8 @@ fn alias_roundtrips(two_sided: bool) {
     let [base, alias] = memory.views;
     assert!(crate::inplace::native_stretch(base, BYTES).is_none(), "file import is excluded");
     let (buffer, data, cpu) = if two_sided {
-        super::buffer_sides(BYTES as u64, super::card_for, &super::CARD_BYTES[0]).expect("two-sided buffer")
+        super::buffer_sides(BYTES as u64, |s| super::card_for(s, BYTES as u64), super::card_release)
+            .expect("two-sided buffer")
     } else {
         let (buffer, data) = host.shared_buffer(BYTES as u64).expect("copy-only host buffer");
         (buffer, data, None)
@@ -88,14 +89,14 @@ fn alias_roundtrips(two_sided: bool) {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, base as u64, BYTES as u64);
     if two_sided {
-        let staging = cpu.expect("card copy required; set VICTORY_CARD_BUFFERS_MIN_KB=64");
+        let (staging, reserved_bytes) = cpu.expect("card copy required; set VICTORY_CARD_BUFFERS_MIN_KB=64");
         let file = std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1");
         let private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
         assert_eq!(staging.shared().is_none(), file || private);
         shadow.card = Some(super::Card {
             staging, before: Default::default(), before_lock: Default::default(),
             dirty: Default::default(), sent: Default::default(), touched: Default::default(),
-            me: Default::default(), size: BYTES as u64, arena: super::Arena::No,
+            me: Default::default(), size: BYTES as u64, reserved_bytes, arena: super::Arena::No,
         });
     }
     let shadow = Arc::new(shadow);

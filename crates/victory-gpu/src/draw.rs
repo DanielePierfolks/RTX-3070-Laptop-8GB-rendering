@@ -600,8 +600,9 @@ pub(crate) fn quiet_waits() -> bool {
 
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
-    table: crate::indirect::batch::Table,
-    scratch: ID3D12Resource,
+    /// Its table and scratch buffer; `None` for a wait alone recorded ahead of
+    /// executions launched by the amplification stage (`crate::indirect::amplify`).
+    clamp: Option<(crate::indirect::batch::Table, ID3D12Resource)>,
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
@@ -681,6 +682,9 @@ pub(crate) struct State {
     ambient_tables: Vec<(u8, u32)>,
     /// Cached host VRS key last bound on this list (`crate::vrs`).
     vrs_key: u64,
+    /// The next bind of a mesh pipeline uses its amplification-stage PSO
+    /// (`crate::indirect::amplify`).
+    amplified: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -3139,15 +3143,19 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso = match (&p.amplify, self.amplified) {
+            (Some((amplified, _)), true) => amplified,
+            _ => &p.pso,
+        };
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();
             }
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
@@ -5962,8 +5970,8 @@ impl State {
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
         {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            match list.list6() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
@@ -5979,7 +5987,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             }
         } else {
             false
@@ -6985,10 +6993,8 @@ impl State {
         self.quiet = false;
     }
 
-    /// Whether a full wait recorded now in `list` has anything to wait for,
-    /// or is kept anyway ([`quiet_waits`]).
-    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
-        if list.first_use(Self::QUIET_USE) {
+    fn take_wait(&mut self, first_use: bool, enabled: bool) -> bool {
+        if first_use {
             self.quiet = false;
         }
         let needed = !self.quiet;
@@ -6997,7 +7003,26 @@ impl State {
         if !needed {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
         }
-        needed || !quiet_waits()
+        needed || !enabled
+    }
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        self.take_wait(list.first_use(Self::QUIET_USE), quiet_waits())
+    }
+
+    /// Computes whether an indirect clamp pass needs a leading UAV barrier and
+    /// marks `self.quiet = false` because the clamp writes the list's `budget`
+    /// UAV without a trailing barrier (and on failure, no leading barrier ran).
+    fn take_clamp_wait(&mut self, first_use: bool, enabled: bool) -> bool {
+        let wait = self.take_wait(first_use, enabled);
+        self.wrote();
+        wait
+    }
+
+    fn clamp_wait(&mut self, list: &HostList) -> bool {
+        self.take_clamp_wait(list.first_use(Self::QUIET_USE), quiet_waits())
     }
 
     const QUIET_USE: usize = usize::MAX - 0x79;
@@ -7065,24 +7090,93 @@ impl State {
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some((table, scratch)) = &mut b.clamp
+            && let Some(at) = table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at, SLOT, false));
+            return Some((scratch.clone(), at, SLOT, false));
         }
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let wait = self.wait_needed(list);
+        let wait = self.clamp_wait(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.cache.side_changed(true);
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
+        self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false, anywhere: false });
         if batches() == 3 {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))
+    }
+
+    /// Before an indirect mesh execution launched by the amplification stage
+    /// (`crate::indirect::amplify`): record a UAV wait where `batched` would
+    /// open a new batch, so the amplification shader reads the same writes a
+    /// clamp pass would have seen.
+    fn amplified_wait(&mut self, list: &HostList, arguments: u64, len: u64) {
+        const BATCH_USE: usize = usize::MAX - 0x78;
+        if list.first_use(BATCH_USE) {
+            self.batch = None;
+        }
+        self.synced();
+        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+            self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
+        }
+        if self.batch.is_some() {
+            return;
+        }
+        unsettle_indirect(list);
+        if self.wait_needed(list) {
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &[crate::indirect::full_wait()]) };
+            crate::indirect::amplify::WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        if batches() == 3 {
+            list.batch_opened();
+        }
+        self.batch = Some(Batch { clamp: None, wrote: false, anywhere: false });
+    }
+
+    /// Launches a single-record indirect mesh execution through the pipeline's
+    /// amplification stage (`crate::indirect::amplify`) without a clamp pass.
+    fn amplified_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (buffer, at): (&ID3D12Resource, u64),
+        root_at: u32,
+        (arguments, len): (u64, u64),
+    ) -> bool {
+        self.window = None;
+        self.amplified_wait(list, arguments, len);
+        self.amplified = true;
+        let ran = self.prepare_for(list, false, true);
+        self.amplified = false;
+        if !ran {
+            return false;
+        }
+        let Some(l6) = list.list6() else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind 10 max 1 at {arguments:#x}, amplified"), false));
+        #[cfg(feature = "diagnostics")]
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, 1, &self.user);
+        self.mesh_scissor(list, true);
+        // SAFETY: an open list with everything set; `args.refresh` kept `buffer` live.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+        self.put_view(&list.list, false, crate::rootcache::Kind::Srv, root_at, gpu);
+        unsafe { l6.DispatchMesh(1, 1, 1) };
+        self.mesh_scissor(list, false);
+        crate::indirect::amplify::RUNS.fetch_add(1, Ordering::Relaxed);
+        self.drew(Some(p));
+        self.finish_depth_writes(list);
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -7188,6 +7282,24 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Single-record indirect mesh execution via the amplification stage
+        // (`crate::indirect::amplify`): no clamp compute dispatch, only a UAV
+        // wait where a new clamp batch would have opened.
+        if kind == MESH
+            && batches() > 0
+            && max == 1
+            && count.is_none()
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && mesh_test() != 2
+            && let Some((_, root_at)) = &p.amplify
+            && crate::indirect::amplify::now()
+        {
+            let at = args.offset(arguments);
+            if at % 4 == 0 {
+                args.refresh(list, arguments, len);
+                return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len));
+            }
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -7258,7 +7370,7 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let wait = self.wait_needed(list);
+                let wait = self.clamp_wait(list);
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
@@ -7266,12 +7378,12 @@ impl State {
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
-                    self.quiet = false;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.cache.side_changed(true);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,

@@ -233,16 +233,18 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
-    -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
-{
+fn buffer_sides(
+    size: u64,
+    make_card: impl FnOnce(u64) -> Option<(ID3D12Resource, u64)>,
+    on_fail: impl FnOnce(u64, u64),
+) -> Option<(ID3D12Resource, *mut u8, Option<(CardCpu, u64)>)> {
     let host = host()?;
     if CardCpu::private_enabled() {
-        if let Some(gpu) = make_card(size) {
+        if let Some((gpu, reserved)) = make_card(size) {
             if let Some((cpu, data)) = CardCpu::allocate(size) {
-                return Some((gpu, data, Some(cpu)));
+                return Some((gpu, data, Some((cpu, reserved))));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
+            on_fail(size, reserved);
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
@@ -250,7 +252,7 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
     }
     let (buffer, data) = host.shared_buffer(size)?;
     Some(match make_card(size) {
-        Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
+        Some((gpu, reserved)) => (gpu, data, Some((CardCpu::Shared(buffer), reserved))),
         None => (buffer, data, None),
     })
 }
@@ -293,6 +295,9 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes charged to the room kept for large buffers ([`card_reserve`]),
+    /// given back when this side goes.
+    reserved_bytes: u64,
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
@@ -579,8 +584,59 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+/// Bytes of the room kept for large buffers ([`card_reserve`]) currently charged.
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+/// Serializes card-buffer admission accounting (`CARD_BYTES[0]` + `CARD_RESERVED`).
+static CARD_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Keeps 1/8 of the card buffer quota (up to 64 MiB) reserved for >= 16 MiB
+/// buffers so thousands of small 1-4 KiB buffers cannot starve big upscaler /
+/// scratch buffers out of VRAM on 8 GB GPUs.
+fn card_reserve(most: u64) -> u64 {
+    let bytes = (most / 8).min(64 << 20) / 65536 * 65536;
+    if bytes >= 16 << 20 { bytes } else { 0 }
+}
+
+fn card_reserved_bytes(size: u64, len: u64, used: u64, reserved: u64, most: u64) -> Option<u64> {
+    if size > most.saturating_sub(used) {
+        return None;
+    }
+    let ordinary_used = used.saturating_sub(reserved);
+    let ordinary_free = (most - card_reserve(most)).saturating_sub(ordinary_used);
+    let needed = size.saturating_sub(ordinary_free);
+    (needed == 0 || len >= 16 << 20).then_some(needed)
+}
+
+fn card_release(size: u64, reserved_bytes: u64) {
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if reserved_bytes != 0 {
+        CARD_RESERVED.fetch_sub(reserved_bytes, Ordering::Relaxed);
+    }
+}
+
+/// On <= 9 GiB GPUs (e.g. RTX 3070 8 GB), apply `least` to the title buffer's
+/// true byte length `len` rather than 64 KiB-rounded `size` so tiny 1-4 KiB
+/// buffers stay in system memory instead of consuming 64 KiB VRAM each.
+fn card_least_by_length() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| budget <= 9 << 30)
+    })
+}
+
+fn card_size_eligible(size: u64, len: u64, least: u64, by_length: bool) -> bool {
+    (if by_length { len } else { size }) >= least && size < 1 << 30
+}
+
+fn card_copy_size_allowed(size: u64, len: u64, least: u64) -> bool {
+    card_size_eligible(size, len, least, card_least_by_length())
+}
+
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    let there = card_room_for(size, len);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -590,8 +646,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, 0))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -608,29 +665,13 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
-fn card_copy_size_allowed(size: u64, least: u64) -> bool {
-    size >= least && size < 1 << 30
-}
-
-fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
-    if bytes.fetch_add(size, Ordering::Relaxed) + size > most {
-        bytes.fetch_sub(size, Ordering::Relaxed);
-        return false;
-    }
-    true
-}
-
-/// Whether a title buffer's copy of `size` bytes is to have a device-local side, before one is
-/// allocated ([`card_room_for`]): exactly the checks `card_for` makes, without allocating. `Err`
-/// is why not: the copy then stays in system memory (or gets `VICTORY_CARD_ALL`'s second side),
-/// counted in [`crate::residency`].
-fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
+fn card_admission(size: u64, len: u64) -> Result<(), crate::residency::Fallback> {
     use crate::residency::Fallback;
     if !cards() {
         return Err(Fallback::SwitchOff);
     }
     let (least, most) = card_limits();
-    if !card_copy_size_allowed(size, least) {
+    if !card_copy_size_allowed(size, len, least) {
         return Err(Fallback::NotEligible);
     }
     let Some(host) = host() else {
@@ -645,19 +686,21 @@ fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
     {
         return Err(Fallback::Budget);
     }
-    if CARD_BYTES[0].load(Ordering::Relaxed) + size > most {
+    let live = CARD_BYTES[0].load(Ordering::Relaxed);
+    let kept = CARD_RESERVED.load(Ordering::Relaxed);
+    if card_reserved_bytes(size, len, live, kept, most).is_none() {
         return Err(Fallback::Cap);
     }
     Ok(())
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if !card_copy_size_allowed(size, least) {
+    if !card_copy_size_allowed(size, len, least) {
         return None;
     }
     let host = host()?;
@@ -699,16 +742,24 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if !reserve_card_copy_bytes(&CARD_BYTES[0], size, most) {
-        return None;
-    }
+    let reserved_bytes = {
+        let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let live = CARD_BYTES[0].load(Ordering::Relaxed);
+        let kept = CARD_RESERVED.load(Ordering::Relaxed);
+        let reserved_bytes = card_reserved_bytes(size, len, live, kept, most)?;
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if reserved_bytes != 0 {
+            CARD_RESERVED.fetch_add(reserved_bytes, Ordering::Relaxed);
+        }
+        reserved_bytes
+    };
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
     let buffer = ahead.or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_release(size, reserved_bytes);
     }
-    buffer
+    buffer.map(|buffer| (buffer, reserved_bytes))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -1135,6 +1186,7 @@ fn card_late_windows() {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
+            reserved_bytes: 0,
             arena: Arena::No,
         });
         for (to, from) in [
@@ -5569,7 +5621,7 @@ impl Drop for Shadow {
                 // second side is system memory is in the placement ledger instead.
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                card_release(card.size, card.reserved_bytes);
             }
             if card.before.get_mut().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -8624,6 +8676,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                reserved_bytes: 0,
                 arena: Arena::No,
             });
         }
@@ -8930,6 +8983,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            reserved_bytes: 0,
             arena: super::Arena::No,
         });
         super::CARD_BYTES[0].fetch_add(len as u64, Ordering::Relaxed);
@@ -9707,7 +9761,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(Arc::new(shadow));
             return BufferHit::Found(entry.shadow.clone());
         }
-        let admission = card_admission(size);
+        let admission = card_admission(size, len);
         // The copies the policy refuses a device-local side are the ones that would stay in
         // system memory: place them over the title's own backing instead, when it can be opened
         // (`crate::inplace::place_fallback`; off by default, the mirror as the fallback).
@@ -9719,10 +9773,10 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
+        let Some((buffer, data, cpu)) = buffer_sides(size, |s| card_for(s, len), card_release) else {
             return BufferHit::Found(None);
         };
-        let card = cpu.map(|staging| {
+        let card = cpu.map(|(staging, reserved_bytes)| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -9737,6 +9791,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size,
+                reserved_bytes,
                 arena: Arena::No,
             }
         });
@@ -10152,6 +10207,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        reserved_bytes: 0,
         arena,
     });
     let shadow = Arc::new(shadow);
@@ -10285,10 +10341,12 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<ID3D12Resource> =
-        |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
-    let card = cpu.map(|staging| {
+    let (buffer, data, cpu) = buffer_sides(
+        len,
+        |l| if card_late() > 0 && !windows_own() { None } else { window_card_for(l).map(|b| (b, 0)) },
+        |s, _| { WINDOW_CARD_BYTES.fetch_sub(s, Ordering::Relaxed); },
+    )?;
+    let card = cpu.map(|(staging, reserved_bytes)| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
@@ -10302,6 +10360,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
+            reserved_bytes,
             arena: Arena::No,
         }
     });
@@ -11255,29 +11314,38 @@ mod window_tests {
 
     #[test]
     fn small_card_copy_burst_can_displace_a_large_buffer() {
-        use super::{AtomicU64, card_copy_size_allowed, reserve_card_copy_bytes};
+        use super::{card_reserve, card_reserved_bytes, card_size_eligible};
         const MIB: u64 = 1 << 20;
         const LARGE: u64 = 64 * MIB;
-        // Use the RTX 4060's reported DXGI budget from #946, with synthetic requests.
         let (default_min, limit) = resolve_card_limits(Some(7189 * MIB), None, None);
         let run = |minimum| {
-            let bytes = AtomicU64::new(0);
-            let admit = |size| {
-                card_copy_size_allowed(size, minimum) && reserve_card_copy_bytes(&bytes, size, limit)
+            let mut used = 0u64;
+            let mut reserved = 0u64;
+            let mut admit = |size| {
+                if !card_size_eligible(size, size, minimum, true) {
+                    return false;
+                }
+                let Some(r) = card_reserved_bytes(size, size, used, reserved, limit) else {
+                    return false;
+                };
+                used += size;
+                reserved += r;
+                true
             };
             let small_copies = (0..1536).filter(|_| admit(MIB)).count();
             let large_admitted = admit(LARGE);
-            (small_copies, large_admitted, bytes.into_inner())
+            (small_copies, large_admitted, used)
         };
 
-        // The launcher's 64 KiB minimum spends the allowance before the large copy arrives.
-        assert_eq!(run(64 << 10), (1294, false, 1294 * MIB));
-        // A 16 MiB minimum (the default before 65dc0af3) keeps the allowance for the large copy.
+        // Reserved 64 MiB keeps room for the 64 MiB large buffer even after a burst of 1 MiB buffers.
+        assert_eq!(card_reserve(limit), 64 * MIB);
+        assert_eq!(run(64 << 10), (1230, true, 1294 * MIB));
         assert_eq!(run(16 * MIB), (0, true, LARGE));
-        // Since 65dc0af3 a card of 12 GiB or less keeps copies from half a MiB, so small copies
-        // take the allowance first: measured faster there (CPU search 377 MB to 14.7 MB a frame).
         assert_eq!(default_min, 512 << 10);
-        assert_eq!(run(default_min), (1294, false, 1294 * MIB));
+        assert_eq!(run(default_min), (1230, true, 1294 * MIB));
+        // On <= 9 GiB GPUs, tiny 1 KiB buffers (rounded to 64 KiB) do not qualify under 64 KiB min.
+        assert!(!card_size_eligible(64 << 10, 1 << 10, 64 << 10, true));
+        assert!(card_size_eligible(64 << 10, 1 << 10, 64 << 10, false));
     }
 
     #[test]
