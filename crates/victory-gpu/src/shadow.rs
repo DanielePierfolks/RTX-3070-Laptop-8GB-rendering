@@ -5841,6 +5841,29 @@ mod landing_tests {
         copy.take(title, title + PAGES * PAGE, true);
         assert_eq!(copy.take_dirty(), []);
     }
+
+    /// Once shaders have written to a card copy (`self.written`), `take_blocks`
+    /// must not skip uploading pages whose title bytes match stale `self.data`,
+    /// because `WC_NO_BACK` / `UNIFIED_BACK` leaves GPU writes on the card side.
+    #[test]
+    fn take_blocks_uploads_whole_range_after_gpu_write() {
+        const PAGES: usize = 3;
+        let room = vec![5u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![5u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+
+        // Before any GPU write: title == side skips all unchanged 4 KiB blocks.
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), []);
+
+        // After a GPU write: `take()` must fall back to full `copy()` so stale
+        // card bytes are overwritten even when title == side.
+        copy.written.store(true, std::sync::atomic::Ordering::Release);
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), [(0, PAGES * KERNEL_PAGE)]);
+        drop(room);
+    }
 }
 
 #[cfg(test)]
@@ -6488,14 +6511,14 @@ impl Shadow {
             // shortcut (pre-existing, not placement's): a host copy of the same bytes that a
             // shader writes through a *different* copy is not told: the card's writes are not
             // seen by write watching.
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
             let len = len.min(self.left(address));
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
             let wc_left = if wc_pieces_any() {
                 wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window
             } else {
@@ -6519,14 +6542,14 @@ impl Shadow {
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
         let len = len.min(self.left(address));
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
@@ -6551,7 +6574,7 @@ impl Shadow {
             if len == 0 {
                 return;
             }
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
             let wc_left = if wc_pieces_any() {
                 wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window
             } else {
@@ -6572,7 +6595,7 @@ impl Shadow {
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             if unified_stats() {
                 unified_pieces(address, clamped, true, false, None);
@@ -6607,7 +6630,7 @@ impl Shadow {
                 }
             }
             if !ranges.is_empty() {
-                self.written.store(true, Ordering::Relaxed);
+                self.written.store(true, Ordering::Release);
                 for (a, b) in ranges {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
@@ -6616,7 +6639,7 @@ impl Shadow {
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -8112,7 +8135,12 @@ impl Shadow {
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && !crate::host::upcheck::on() {
-                let blocks = take_blocks();
+                // Only diff every 4 KiB page against `self.data` when shaders have
+                // never written the card side (`!self.written`); under `WC_NO_BACK` /
+                // `UNIFIED_BACK`, GPU writes stay on the card without updating
+                // `self.data`, so skipping a page whose title bytes still match stale
+                // `self.data` would leave stale GPU-written data on the card.
+                let blocks = take_blocks() && !self.written.load(Ordering::Acquire);
                 if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
                     return self.take_landed(from, to, blocks);
                 }

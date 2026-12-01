@@ -5405,11 +5405,17 @@ impl HostHeap {
     /// `retired`, before another allocation can publish a new one in them.
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
+            let idx = (self.count + slot) as usize;
             if slots.is_taken(slot) == Some(true)
-                && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(kept) = self.kept.get(idx)
             {
-                retired.push(resource);
+                let mut guard = kept.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hint) = self.kept_raw.get(idx) {
+                    hint.store(0, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(resource) = guard.take() {
+                    retired.push(resource);
+                }
             }
         }
     }
@@ -5613,8 +5619,10 @@ impl HostHeap {
                 hint.store(raw, Release);
                 return;
             }
-            hint.store(raw, Release);
-            std::mem::replace(&mut *slot, make())
+            let new = make();
+            let actual = new.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+            hint.store(actual, Release);
+            std::mem::replace(&mut *slot, new)
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -6259,9 +6267,11 @@ impl HostHeap {
     }
 
     fn raw_in(&self, index: u32) -> Option<usize> {
-        use windows::core::Interface;
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        Some(kept.as_ref()?.as_raw() as usize)
+        let raw = self
+            .kept_raw
+            .get(index as usize)?
+            .load(std::sync::atomic::Ordering::Acquire);
+        (raw != 0).then_some(raw)
     }
 
     /// What slot `index` views (diagnostics).

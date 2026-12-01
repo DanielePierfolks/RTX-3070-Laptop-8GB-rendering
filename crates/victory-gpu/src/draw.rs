@@ -1986,7 +1986,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 kept_records.get(index as usize).and_then(Option::as_ref),
                 record,
             )
-            .filter(|((copy, ..), _)| !copy.is_taken_over())
+            .filter(|((copy, ..), _)| !copy.is_taken_over() && host.shows(index, &copy.buffer) != Some(false))
         } else {
             None
         };

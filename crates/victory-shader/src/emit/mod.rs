@@ -1117,7 +1117,11 @@ fn emit_strict(
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
                 // `VICTORY_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                if !crate::fold::enabled()
+                    && crate::fold::last_resort()
+                    && fold_named(c)
+                    && crate::fold::fits_host_regs(native.vgprs)
+                {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
