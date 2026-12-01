@@ -63,11 +63,11 @@ pub(crate) fn beside_on() -> bool {
 }
 
 /// Whether a landing batches a copy's pieces into one `land_card` and opens
-/// their guards a run at a time (`VICTORY_LAND_BATCH=0`: one piece at a time
-/// and the 256 KiB jobs, as before; for an A/B in one binary).
+/// their guards a run at a time (`VICTORY_LAND_BATCH=1`: opt-in; off by
+/// default: one piece at a time and the 256 KiB jobs, avoiding extra scan/stall).
 pub(crate) fn batch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BATCH").is_some_and(|v| v == "1"))
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
@@ -431,8 +431,12 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 /// and a copy's pieces cut into at most `threads()` jobs, so that one big
 /// copy still keeps every landing thread at work.
 pub(crate) fn jobs(pieces: &[(usize, usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    jobs_with(pieces, batch_on())
+}
+
+fn jobs_with(pieces: &[(usize, usize, usize)], batched: bool) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    if !batch_on() {
+    if !batched {
         // As before the switch: runs of about [`JOB`] bytes that end where a
         // block ends, whatever copy they are of.
         let (mut from, mut bytes) = (0, 0);
@@ -931,8 +935,9 @@ mod batch_tests {
     /// most `threads()` jobs, so every landing thread still has one.
     #[test]
     fn jobs_keep_copies_apart_and_fill_the_threads() {
+        assert!(!batch_on(), "VICTORY_LAND_BATCH defaults to off");
         let pieces: Vec<(usize, usize, usize)> = (0..64).map(|i| (7usize, i * BLOCK, BLOCK)).collect();
-        let ranges = jobs(&pieces);
+        let ranges = jobs_with(&pieces, true);
         assert!(!ranges.is_empty());
         assert!(ranges.len() <= threads(), "no more jobs than landing threads: {}", ranges.len());
         assert!(ranges.iter().all(|job| !job.is_empty()));
@@ -944,8 +949,18 @@ mod batch_tests {
         for i in 0..16 {
             both.push((9usize, i * BLOCK, BLOCK));
         }
-        for job in jobs(&both) {
+        for job in jobs_with(&both, true) {
             assert!(both[job.clone()].windows(2).all(|w| w[0].0 == w[1].0), "one copy to a job");
+        }
+
+        // Unbatched default path stays contiguous, non-empty, and covers every piece.
+        let unbatched = jobs_with(&pieces, false);
+        assert!(!unbatched.is_empty());
+        assert!(unbatched.iter().all(|job| !job.is_empty()));
+        assert_eq!(unbatched.first().map(|j| j.start), Some(0));
+        assert_eq!(unbatched.last().map(|j| j.end), Some(pieces.len()));
+        for w in unbatched.windows(2) {
+            assert_eq!(w[0].end, w[1].start);
         }
     }
 
@@ -956,19 +971,21 @@ mod batch_tests {
         let pieces: Vec<(usize, usize, usize)> = (0..37)
             .map(|i| (3usize, i * BLOCK + i % 3 * PAGE, BLOCK - i % 3 * PAGE))
             .collect();
-        let jobs = jobs(&pieces);
-        assert_eq!(jobs.first().map(|job| job.start), Some(0));
-        assert_eq!(jobs.last().map(|job| job.end), Some(pieces.len()));
-        for w in jobs.windows(2) {
-            assert_eq!(w[0].end, w[1].start);
-        }
-        for job in &jobs {
-            if job.start > 0 {
-                assert_ne!(
-                    pieces[job.start - 1].1 / BLOCK,
-                    pieces[job.start].1 / BLOCK,
-                    "a job begins where a block begins"
-                );
+        for batched in [true, false] {
+            let jobs = jobs_with(&pieces, batched);
+            assert_eq!(jobs.first().map(|job| job.start), Some(0));
+            assert_eq!(jobs.last().map(|job| job.end), Some(pieces.len()));
+            for w in jobs.windows(2) {
+                assert_eq!(w[0].end, w[1].start);
+            }
+            for job in &jobs {
+                if job.start > 0 {
+                    assert_ne!(
+                        pieces[job.start - 1].1 / BLOCK,
+                        pieces[job.start].1 / BLOCK,
+                        "a job begins where a block begins (batched={batched})"
+                    );
+                }
             }
         }
     }

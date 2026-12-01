@@ -225,10 +225,9 @@ fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         for i in 0..THREADS {
             let started = std::thread::Builder::new().name(format!("victory-apu-{i}")).spawn(|| {
-                // Sound is due on time whatever else is busy: above normal,
-                // as the hardware it stands for never waited for a processor.
+                // Normal priority so Opus decoding never preempts GPU submission threads.
                 // SAFETY: the calling thread's own priority.
-                unsafe { SetThreadPriority(GetCurrentThread(), 1) };
+                unsafe { SetThreadPriority(GetCurrentThread(), 0) };
                 loop {
                     let (shared, stream) = {
                         let pool = pool();

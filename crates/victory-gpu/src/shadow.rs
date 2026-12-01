@@ -1180,17 +1180,42 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// How long a window with a side in the card's memory may be held by no list
 /// and no slot before it is let go, in milliseconds
-/// (`VICTORY_CARD_WINDOWS_IDLE_MS`; 0, the default: as other windows, five
-/// minutes while the PC has RAM free).
+/// (`VICTORY_CARD_WINDOWS_IDLE_MS`; on `<= 8 GiB` cards when card windows are
+/// active, defaults to `30_000` ms so loading-screen windows release promptly;
+/// on larger cards `0`: five minutes while the PC has RAM free).
 ///
 /// Windows get card room in the order draws first ask for them, until a fifth
 /// of the card's budget is left. Most of the windows on the card can sit
 /// idle for a long time while every window made after them is read over the
 /// bus. One idle this long gives its room back to the next window made.
+fn resolve_card_windows_idle_ms(
+    local_vram_budget: Option<u64>,
+    card_windows_bytes: u64,
+    asked_ms: Option<u64>,
+) -> u64 {
+    if let Some(ms) = asked_ms {
+        return ms;
+    }
+    const EIGHT_GIB_MB: u64 = 8 * 1024;
+    if card_windows_bytes > 0 && local_vram_budget.is_some_and(|b| (b >> 20) <= EIGHT_GIB_MB) {
+        30_000
+    } else {
+        0
+    }
+}
+
 fn card_windows_idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let ms = resolve_card_windows_idle_ms(budget, window_card_most(), asked);
+        if ms > 0 {
+            tracing::info!(card_windows_idle_ms = ms, asked = asked.is_some(), "card window idle reclaim");
+        }
+        ms
     })
 }
 
@@ -11006,6 +11031,22 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(15450 << 20)), 2560);
         assert_eq!(super::default_window_card_mb(Some(20 * GIB)), 5120);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 5120);
+    }
+
+    #[test]
+    fn card_windows_idle_reclaim_defaults_to_30s_on_8gb_adapters() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // <= 8 GiB with active card windows defaults to 30_000 ms.
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(7250 * MIB), 512 * MIB, None), 30_000);
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(8 * GIB), 512 * MIB, None), 30_000);
+        // Without active card windows or on > 8 GiB adapters, defaults to 0.
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(7250 * MIB), 0, None), 0);
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(12 * GIB), 512 * MIB, None), 0);
+        assert_eq!(super::resolve_card_windows_idle_ms(None, 512 * MIB, None), 0);
+        // Explicit overrides always win (including 0 opt-out).
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(7250 * MIB), 512 * MIB, Some(0)), 0);
+        assert_eq!(super::resolve_card_windows_idle_ms(Some(12 * GIB), 512 * MIB, Some(45_000)), 45_000);
     }
 
     #[test]

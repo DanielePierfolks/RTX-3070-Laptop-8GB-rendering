@@ -2085,12 +2085,12 @@ static CLEAN_BITS: Bits = Bits::new();
 static HELD_BITS: Bits = Bits::new();
 
 fn parse_guards_lockfree(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_none_or(|v| v != "0")
+    val.is_some_and(|v| v == "1")
 }
 
 /// Whether read-only guard and publish checks inspect [`CLEAN_BITS`] and
-/// [`HELD_BITS`] without taking the guards' lock (`VICTORY_GUARDS_LOCKFREE=0`
-/// opts out to the locked path).
+/// [`HELD_BITS`] without taking the guards' lock (`VICTORY_GUARDS_LOCKFREE=1`
+/// opts in; off by default).
 fn guards_lockfree() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_guards_lockfree(std::env::var_os("VICTORY_GUARDS_LOCKFREE").as_deref()))
@@ -2901,8 +2901,8 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
 /// With an optional lock-free mirror of its bits, kept by `insert`, `remove`,
-/// and `insert_all` under the guards' lock ([`guards_lockfree`]).
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
+/// and `insert_all` under the guards' lock when its gate is active ([`guards_lockfree`]).
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<(&'static Bits, fn() -> bool)>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -2913,10 +2913,21 @@ impl Blocks {
         Blocks(BTreeMap::new(), None)
     }
 
-    /// A set whose bits `bits` mirrors: set after a block goes in, cleared
-    /// as it goes out (before whoever takes it out clears [`PUBLISHED`]).
+    /// A set whose bits `bits` mirrors whenever `active()` returns true: set
+    /// after a block goes in, cleared as it goes out (before whoever takes it
+    /// out clears [`PUBLISHED`]).
+    const fn mirrored_when(bits: &'static Bits, active: fn() -> bool) -> Blocks {
+        Blocks(BTreeMap::new(), Some((bits, active)))
+    }
+
+    #[cfg(test)]
     const fn mirrored(bits: &'static Bits) -> Blocks {
-        Blocks(BTreeMap::new(), Some(bits))
+        Blocks::mirrored_when(bits, || true)
+    }
+
+    #[inline]
+    fn mirror(&self) -> Option<&'static Bits> {
+        self.1.and_then(|(bits, active)| active().then_some(bits))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -2934,7 +2945,7 @@ impl Blocks {
         let was = *word;
         *word |= 1 << (block % 64);
         let new = was != *word;
-        if new && let Some(bits) = self.1 {
+        if new && let Some(bits) = self.mirror() {
             bits.set(block);
         }
         new
@@ -2949,7 +2960,7 @@ impl Blocks {
         let was = *word;
         *word &= !(1 << (block % 64));
         let there = was != *word;
-        if there && let Some(bits) = self.1 {
+        if there && let Some(bits) = self.mirror() {
             bits.clear(block);
         }
         there
@@ -2972,7 +2983,7 @@ impl Blocks {
             }
             block = piece_end;
         }
-        if let Some(bits) = self.1 {
+        if let Some(bits) = self.mirror() {
             bits.set_all(blocks.start, blocks.end);
         }
     }
@@ -3260,9 +3271,9 @@ fn protect_write() -> std::sync::RwLockWriteGuard<'static, ()> {
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
     soft: Blocks::new(),
-    clean: Blocks::mirrored(&CLEAN_BITS),
+    clean: Blocks::mirrored_when(&CLEAN_BITS, guards_lockfree),
     absent: Blocks::new(),
-    held: Blocks::mirrored(&HELD_BITS),
+    held: Blocks::mirrored_when(&HELD_BITS, guards_lockfree),
     told: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
@@ -3784,6 +3795,7 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
         PROTECTED.clear(block);
     };
     let guards = &mut *g;
+    let clean_mirror = guards.clean.mirror();
     for (from, to) in prepared.ok_runs {
         let mut block = from;
         while block < to {
@@ -3814,7 +3826,7 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
                     }
                     if clean != 0 {
                         clean_piece[word_idx] |= clean;
-                        if let Some(bits) = guards.clean.1 {
+                        if let Some(bits) = clean_mirror {
                             bits.set_word(piece_idx * Blocks::WORDS + word_idx, clean);
                         }
                     }
@@ -8455,11 +8467,11 @@ mod ask_holds {
     }
 
     #[test]
-    fn guards_lockfree_defaults_on_and_honors_zero_opt_out() {
+    fn guards_lockfree_defaults_off_and_honors_one_opt_in() {
         use std::ffi::OsStr;
-        assert!(super::parse_guards_lockfree(None));
+        assert!(!super::parse_guards_lockfree(None));
         assert!(super::parse_guards_lockfree(Some(OsStr::new("1"))));
-        assert!(super::parse_guards_lockfree(Some(OsStr::new(""))));
+        assert!(!super::parse_guards_lockfree(Some(OsStr::new(""))));
         assert!(!super::parse_guards_lockfree(Some(OsStr::new("0"))));
     }
 

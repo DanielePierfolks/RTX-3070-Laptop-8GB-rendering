@@ -188,6 +188,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Looks behind the guard in a row (no write seen) that found the
+    /// texture as it was ([`hash_backoff`]).
+    quiet: u32,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -309,6 +312,48 @@ fn turn_phase(start: usize) -> u64 {
     } else {
         (start >> 16) as u64
     }
+}
+
+/// Whether a guarded texture the guard saw no write to, whose last
+/// [`backoff_after`] looks behind the guard found it as it was, takes only
+/// one of every [`backoff_every`] of its turns (`VICTORY_TEXTURE_HASH_BACKOFF=1`,
+/// off by default; ported from mandy `b8bd37111` / El1xr `d9fc89a4`).
+fn hash_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HASH_BACKOFF").is_some_and(|v| v == "1"))
+}
+
+/// One turn in this many for a quiet texture ([`hash_backoff`];
+/// `VICTORY_TEXTURE_HASH_BACKOFF_N`, 16).
+fn backoff_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_N")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n: &u64| n > 1)
+            .unwrap_or(16)
+    })
+}
+
+/// Looks in a row that found a texture as it was before it backs off
+/// ([`hash_backoff`]; `VICTORY_TEXTURE_HASH_BACKOFF_AFTER`, 4).
+fn backoff_after() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4u32)
+            .max(1)
+    })
+}
+
+/// Whether the turn of a texture with phase `phase` in `frame` is one a quiet
+/// texture leaves out ([`hash_backoff`]): its turns, `hash_every` frames apart,
+/// are taken one in `every` once `quiet` reached `after`.
+fn turn_skipped(frame: u64, phase: u64, quiet: u32, after: u32, every: u64, hash_every: u64) -> bool {
+    quiet >= after && !(frame.wrapping_add(phase) / hash_every).is_multiple_of(every)
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -2347,23 +2392,30 @@ impl Staging {
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add(turn_phase(start))
-                .is_multiple_of(HASH_EVERY);
+            let phase = turn_phase(start);
+            let turn = frame.wrapping_add(phase).is_multiple_of(HASH_EVERY);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            let skipped = turn
+                && !hot
+                && hash_backoff()
+                && turn_skipped(frame, phase, last.quiet, backoff_after(), backoff_every(), HASH_EVERY);
+            if !exact && unwritten && (!turn || skipped) && !hot {
                 return 0;
+            }
+            if exact || !unwritten {
+                last.quiet = 0;
             }
             blind = unwritten;
             seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            last.quiet = 0;
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -2441,6 +2493,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            last.quiet = 0;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -2475,6 +2528,9 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if blind && !exact {
+                        last.quiet = last.quiet.saturating_add(1);
+                    }
                     return size;
                 }
                 last.hash = Some(hash);
@@ -2492,6 +2548,9 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if blind && !exact {
+                last.quiet = last.quiet.saturating_add(1);
+            }
             return size;
         }
         last.hash = Some(hash);
@@ -2518,6 +2577,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.quiet = 0;
                 self.detile(read);
             }
             true
@@ -2543,6 +2603,7 @@ impl Staging {
     /// as before.
     fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        last.quiet = 0;
         let mut changed = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -2570,6 +2631,7 @@ impl Staging {
     /// now, the texture's slots are looked at again.
     fn fill(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        last.quiet = 0;
         let start = self.memory as u64;
         let mut there = 0;
         let got = with_read(size, |read| {
@@ -4297,6 +4359,27 @@ mod spare_linear_tests {
             assert!(!lempty, "non-zero byte at {idx} must clear empty");
             assert_eq!(lfp, fingerprint(large.as_ptr() as u64, large.len() as u64));
             large[idx] = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::turn_skipped;
+
+    #[test]
+    fn a_quiet_texture_takes_one_turn_in_n() {
+        let (after, every, hash_every) = (4, 16, 8);
+        for start in [0usize, 0x1_0000, 0x37_0000, 0x7ff3_0000] {
+            let phase = (start >> 16) as u64;
+            let turns: Vec<u64> =
+                (0..2048u64).filter(|f| f.wrapping_add(phase).is_multiple_of(hash_every)).collect();
+            assert_eq!(turns.len(), 256);
+            assert!(turns.iter().all(|&f| !turn_skipped(f, phase, after - 1, after, every, hash_every)));
+            let taken: Vec<u64> =
+                turns.iter().copied().filter(|&f| !turn_skipped(f, phase, after, after, every, hash_every)).collect();
+            assert_eq!(taken.len(), 16, "{start:#x}");
+            assert!(taken.windows(2).all(|w| w[1] - w[0] == every * hash_every), "{start:#x}");
         }
     }
 }
