@@ -1,5 +1,5 @@
 
-name: Build VIctory V16 (Windows)
+name: Build VIctory V16 (Windows - Intel Tiger Lake)
 
 on:
   workflow_dispatch:
@@ -25,38 +25,40 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Windows executable
+      - name: Build Windows executable (Intel Tiger Lake)
         shell: pwsh
-        run: cargo build --locked --profile release-native -p victory --bin victory
+        env:
+          RUSTFLAGS: "-C target-cpu=tigerlake"
+        run: |
+          Write-Host "Building for Intel Tiger Lake: $env:RUSTFLAGS"
+          cargo build --locked --profile release-native -p victory --bin victory
 
       - name: Assemble portable build folder
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $out = Join-Path $PWD 'dist\VIctory-V16-Windows'
+          $out = Join-Path $PWD 'dist\VIctory-V16-Windows-TigerLake'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $exe = Join-Path $PWD 'target\release-native\victory.exe'
           if (!(Test-Path $exe)) { throw "Build output not found: $exe" }
           Copy-Item $exe (Join-Path $out 'victory.exe')
           Copy-Item 'scripts\rtx3070-v16\*' $out -Recurse -Force
           @'
-          VIctory V16 Windows build
+          VIctory V16 Windows build - Intel Tiger Lake
 
-          Built from the repository source using the pinned Rust toolchain.
+          Built from this repository source using the pinned Rust toolchain.
+          Rust target CPU: tigerlake (Intel 11th Gen Tiger Lake, e.g. i7-11800H).
           This archive contains the compiled executable and V16 launcher scripts.
           It does NOT include game files, proprietary game assets, DLSS runtime
           files, or DirectX Agility SDK binaries. Those must be supplied from
           legitimate sources and placed according to the launcher's instructions.
-
-          The executable is built without target-cpu=native so it does not inherit
-          the GitHub runner CPU's instruction-set assumptions.
           '@ | Set-Content -Encoding UTF8 (Join-Path $out 'BUILD-INFO.txt')
-          Compress-Archive -Path $out -DestinationPath (Join-Path $PWD 'VIctory-V16-Windows.zip') -Force
+          Compress-Archive -Path $out -DestinationPath (Join-Path $PWD 'VIctory-V16-Windows-TigerLake.zip') -Force
 
       - name: Upload compiled package
         uses: actions/upload-artifact@v4
         with:
-          name: VIctory-V16-Windows
-          path: VIctory-V16-Windows.zip
+          name: VIctory-V16-Windows-TigerLake
+          path: VIctory-V16-Windows-TigerLake.zip
           if-no-files-found: error
           retention-days: 7
