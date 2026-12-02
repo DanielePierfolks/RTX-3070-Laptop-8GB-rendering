@@ -2471,6 +2471,28 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     with_view_at(i, generation, View::clone)
 }
 
+/// Whether a view record's `generation` encodes an inline descriptor (`CONSTANT` or `PLACED`),
+/// whose validity depends only on its record key rather than an entry in `VIEWS`.
+pub(crate) fn view_kind_is_inline(generation: u32) -> bool {
+    matches!(generation >> KIND_SHIFT, CONSTANT | PLACED)
+}
+
+/// Checks in bulk whether `(index, generation)` entries in `VIEWS` are still current,
+/// acquiring `views_read()` once without cloning any `View`.
+pub(crate) fn views_alive(checks: &[(u32, u32)], out: &mut Vec<bool>) {
+    out.clear();
+    out.reserve(checks.len());
+    let views = views_read();
+    for &(i, generation) in checks {
+        let alive = (generation >> KIND_SHIFT) == 0
+            && views
+                .list
+                .get(i as usize)
+                .is_some_and(|(_, current)| *current == generation);
+        out.push(alive);
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn view_address_at(i: u32, generation: u32) -> u64 {
     match generation >> KIND_SHIFT {
@@ -3942,6 +3964,23 @@ mod dynamic_slots_tests {
 
         release(h2);
         release(h1);
+    }
+
+    #[test]
+    fn views_alive_and_inline_check_track_live_and_released_entries() {
+        let obj_ptr = 0xDEAD_BEEF_1234usize;
+        let obj_words = words_for(View::Shader(obj_ptr, None));
+        let cbv_words = words_for(View::Constant(0x8000, 256));
+        assert!(!view_kind_is_inline(obj_words[1]));
+        assert!(view_kind_is_inline(cbv_words[1]));
+
+        let mut alive = Vec::new();
+        views_alive(&[(obj_words[0], obj_words[1])], &mut alive);
+        assert_eq!(alive, vec![true]);
+
+        forget(obj_ptr);
+        views_alive(&[(obj_words[0], obj_words[1])], &mut alive);
+        assert_eq!(alive, vec![false]);
     }
 }
 

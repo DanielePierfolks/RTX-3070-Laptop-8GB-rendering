@@ -347,6 +347,16 @@ pub(crate) fn fresh(level: u8) -> D3D12_HEAP_FLAGS {
     }
 }
 
+/// [`buffer_not_resident`], plus not zeroed when `VICTORY_NOT_ZEROED >= 1` for
+/// CPU-filled staging/upload buffers ONLY (never shared/UAV/mapped card buffers).
+fn upload_not_zeroed() -> D3D12_HEAP_FLAGS {
+    if zero_level() >= 1 {
+        buffer_not_resident() | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        buffer_not_resident()
+    }
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -9900,6 +9910,11 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            if coming_at_submit() {
+                for list in &runs {
+                    list.take_coming();
+                }
+            }
             card_steps::cut_for(&runs).or_else(|| free_cut(&runs)).or_else(|| cut_waiting(&runs, parts))
         } {
             match split(lists, order, cut) {
@@ -11883,6 +11898,7 @@ impl HostList {
             }
         }
         !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -15529,7 +15545,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    buffer_not_resident(),
+                    upload_not_zeroed(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -15606,7 +15622,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    buffer_not_resident(),
+                    upload_not_zeroed(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,

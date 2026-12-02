@@ -952,6 +952,13 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+/// Caches unchanged bindless buffer-view metadata across `heap_buffer_pass`
+/// rounds (`VICTORY_HEAP_CACHE=0` disables and re-mirrors every 1/16th part).
+fn heap_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_CACHE").is_none_or(|v| v != "0"))
+}
+
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
@@ -1920,19 +1927,82 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans, records } = &mut *kept;
-    let changed = host.buffer_changes();
+    let mut changed = host.buffer_changes();
+    let (skip, verify) = heap_skip();
+    let cache = heap_cache();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
         ranges.clear();
         records.clear();
         host.buffer_slots()
     } else if heap_spread() {
-        // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
-        slots
+        if cache {
+            let part_slots = host.buffer_slots_of(part, parts);
+            changed.sort_unstable();
+            changed.dedup();
+            let mut to_look = Vec::with_capacity(part_slots.len() / 8 + changed.len());
+            let mut obj_checks: Vec<(u32, u32)> = Vec::new();
+            let mut obj_slots: Vec<u32> = Vec::new();
+            for index in part_slots {
+                if changed.binary_search(&index).is_ok() {
+                    continue;
+                }
+                if host.copied_tabled(index, frame) {
+                    ranges.set(index, None);
+                    if let Some(slot) = records.get_mut(index as usize) {
+                        *slot = None;
+                    }
+                    continue;
+                }
+                let keep = if let Some((shadow, _, _)) = ranges.get(index)
+                    && let Some((was_record, _)) = records.get(index as usize).and_then(Option::as_ref)
+                    && let Some(handle) = heap.handle(index)
+                    && let Some(record) = crate::descriptor::record_at(handle)
+                {
+                    let key = u64::from(record[2]) << 32 | u64::from(record[1]);
+                    if record == *was_record
+                        && key != 0
+                        && host.quick_key(index) == key
+                        && !shadow.is_retired()
+                        && !shadow.is_taken_over()
+                        && host.shows(index, &shadow.buffer) != Some(false)
+                    {
+                        if !crate::descriptor::view_kind_is_inline(record[2]) {
+                            obj_checks.push((record[1], record[2]));
+                            obj_slots.push(index);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !keep {
+                    ranges.set(index, None);
+                    to_look.push(index);
+                }
+            }
+            if !obj_checks.is_empty() {
+                let mut alive = Vec::with_capacity(obj_checks.len());
+                crate::descriptor::views_alive(&obj_checks, &mut alive);
+                for (index, ok) in obj_slots.into_iter().zip(alive) {
+                    if !ok {
+                        ranges.set(index, None);
+                        to_look.push(index);
+                    }
+                }
+            }
+            to_look.extend(changed);
+            to_look
+        } else {
+            // The written ones, and this pass's part of the others.
+            ranges.forget_part(part, parts);
+            let mut slots = host.buffer_slots_of(part, parts);
+            slots.extend(changed);
+            slots
+        }
     } else {
         changed
     };
@@ -1967,10 +2037,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
-    let (skip, verify) = heap_skip();
     let (kept_ranges, kept_records) = (&*ranges, &*records);
     // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view; with `VICTORY_HEAP_SKIP`, also the record found from.
+    // an unordered view; with `VICTORY_HEAP_SKIP` or `VICTORY_HEAP_CACHE`,
+    // also the record found from.
     let look = |batch: &mut crate::descriptor::host::QueueFlusher<'_>, index: u32| {
         #[cfg(feature = "diagnostics")]
         if crate::shadow::grow() {
@@ -1983,7 +2053,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let Some(handle) = heap.handle(index) else {
             return (None, None);
         };
-        let record = if skip { crate::descriptor::record_at(handle) } else { None };
+        let record = if skip || cache { crate::descriptor::record_at(handle) } else { None };
         let again = if skip {
             kept_if_same(
                 kept_ranges.get(index),
@@ -2093,7 +2163,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         crate::host::log_removal_context();
     }
     for (index, (shows, record)) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        if skip {
+        if skip || cache {
             let slot = index as usize;
             if records.len() <= slot {
                 records.resize(slot + 1, None);
@@ -2117,15 +2187,36 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
+    let mut last_key = 0usize;
+    let mut last_span = (0u64, 0u64);
+    let mut last_shadow: Option<&std::sync::Arc<crate::shadow::Shadow>> = None;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| {
-            crate::shadow::heap_used(shadow);
-            (shadow.clone(), *from, *to)
+        if key == last_key {
+            last_span.0 = last_span.0.min(*from);
+            last_span.1 = last_span.1.max(*to);
+            continue;
+        }
+        if let Some(prev) = last_shadow {
+            let span = spans.entry(last_key).or_insert_with(|| {
+                crate::shadow::heap_used(prev);
+                (prev.clone(), last_span.0, last_span.1)
+            });
+            span.1 = span.1.min(last_span.0);
+            span.2 = span.2.max(last_span.1);
+        }
+        last_key = key;
+        last_shadow = Some(shadow);
+        last_span = (*from, *to);
+    }
+    if let Some(prev) = last_shadow {
+        let span = spans.entry(last_key).or_insert_with(|| {
+            crate::shadow::heap_used(prev);
+            (prev.clone(), last_span.0, last_span.1)
         });
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        span.1 = span.1.min(last_span.0);
+        span.2 = span.2.max(last_span.1);
     }
     let copies = spans.len();
     *last_spans = copies;

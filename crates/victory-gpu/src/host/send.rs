@@ -916,8 +916,36 @@ fn plan_dirty_ranges<'a>(
     }
 }
 
+/// Pre-warms one [`STEP`] (64 MiB) upload buffer in the background on first
+/// use (`VICTORY_SEND_PREWARM=0` disables) so the first streaming burst avoids
+/// a 10–40 ms synchronous `CreateCommittedResource` hitch.
+fn prewarm_once() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if on_card() || std::env::var_os("VICTORY_SEND_PREWARM").is_some_and(|v| v == "0") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("victory-send-prewarm".into()).spawn(|| {
+            let Some(host) = crate::host::host() else { return };
+            {
+                let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.iter().any(|m| m.size >= STEP) {
+                    return;
+                }
+            }
+            let Some((buffer, data, _)) = host.upload_buffer_maybe_wb(STEP, writeback()) else {
+                return;
+            };
+            name(&buffer, || "bytes a submission sends up (prewarmed)".into());
+            let mem = Memory { buffer, data: data as usize, size: STEP, lent: None };
+            give_back(mem);
+        });
+    });
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+    prewarm_once();
     let began = std::time::Instant::now();
     pass(host)?;
     let mut scratch = TakeScratchGuard::take();

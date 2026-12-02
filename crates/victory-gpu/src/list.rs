@@ -1007,7 +1007,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    with_state_on(host_list_held(this), this, "reset", |host, state| {
         host.reset();
         state.reset(pipeline);
     });

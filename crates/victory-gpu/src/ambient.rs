@@ -611,6 +611,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
+    // Sky pixels do not use diffuse screen probes; skip neighbor reads and AO.
+    if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -871,6 +873,12 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { crate::barstat::rb(list, &[barrier]) };
 }
 
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let barrier = crate::host::uav_barrier(resource);
+    // SAFETY: an open list and a live host buffer kept by the list.
+    unsafe { crate::barstat::rb(list, &[barrier]) };
+}
+
 fn parse_neutral(value: &str) -> Option<f32> {
     value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(2.0))
 }
@@ -976,6 +984,10 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Whether the points have been gathered once (by either stand-in): what
 /// [`without_depth`] may read of them.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Frame number and packed depth dimensions for which `place`+`gather` already ran,
+/// so `Role::Miss` and `Role::Resolve` in the same frame share one `points` pass.
+static GATHERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static GATHERED_DEPTH_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
 /// program whose tables hold the rays' image and no depth of the picture is
@@ -1227,33 +1239,50 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run_scoped = |pso: &ID3D12PipelineState, x, y, z, res: &ID3D12Resource| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            uav_barrier_for(l, res);
+        };
+        let run_global = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let need_gather = |frame: u64, depth_size: [u32; 2]| -> bool {
+            let packed = (u64::from(depth_size[0]) << 32) | u64::from(depth_size[1]);
+            if GATHERED.load(Ordering::Relaxed)
+                && GATHERED_FRAME.load(Ordering::Relaxed) == frame
+                && GATHERED_DEPTH_SIZE.load(Ordering::Relaxed) == packed
+            {
+                return false;
+            }
+            GATHERED_FRAME.store(frame, Ordering::Relaxed);
+            GATHERED_DEPTH_SIZE.store(packed, Ordering::Relaxed);
+            true
+        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run_scoped(&pass.keep, 8, 9, 1, &pass.cells);
+                run_scoped(&pass.mean, 1, 1, 1, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run_global(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 10, 12, 1);
+                if constant == 0.0 && need_gather(crate::frame::current(), views.depth_size) {
+                    run_scoped(&pass.place, 8, 9, 1, &pass.cells);
+                    run_scoped(&pass.gather, 10, 12, 1, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_global(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 10, 12, 1);
-                GATHERED.store(true, Ordering::Relaxed);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if need_gather(crate::frame::current(), views.depth_size) {
+                    run_scoped(&pass.place, 8, 9, 1, &pass.cells);
+                    run_scoped(&pass.gather, 10, 12, 1, &pass.points);
+                    GATHERED.store(true, Ordering::Relaxed);
+                }
+                run_global(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

@@ -874,6 +874,17 @@ fn title_threads(title: &mut Vec<TitleThread>, others: &mut Vec<u32>) -> usize {
     new
 }
 
+fn wanted_title_priority(set: i32, asked: TitlePriorities) -> i32 {
+    match asked {
+        TitlePriorities::AsSet => set,
+        // Preserve THREAD_PRIORITY_TIME_CRITICAL (>= 15) for real-time audio/WASAPI
+        // threads even when capping regular title workers with Most(1).
+        TitlePriorities::Most(_) if set >= 15 => set,
+        TitlePriorities::Most(most) => set.min(most),
+        TitlePriorities::Flat => 0,
+    }
+}
+
 fn title_given(title: &mut [TitleThread], asked: TitlePriorities) -> usize {
     use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
     const UNKNOWN: i32 = 0x7fff_ffff;
@@ -887,11 +898,7 @@ fn title_given(title: &mut [TitleThread], asked: TitlePriorities) -> usize {
         if has != thread.given {
             thread.set = has;
         }
-        let want = match asked {
-            TitlePriorities::AsSet => thread.set,
-            TitlePriorities::Most(most) => thread.set.min(most),
-            TitlePriorities::Flat => 0,
-        };
+        let want = wanted_title_priority(thread.set, asked);
         if want != has {
             // SAFETY: as above.
             unsafe { SetThreadPriority(thread.handle as _, want) };
@@ -1010,6 +1017,10 @@ mod tests {
         assert_eq!(parse_title_priorities(Some("0")), TitlePriorities::Most(0));
         assert_eq!(parse_title_priorities(Some("set")), TitlePriorities::AsSet);
         assert_eq!(parse_title_priorities(Some("flat")), TitlePriorities::Flat);
+        assert_eq!(wanted_title_priority(2, TitlePriorities::Most(1)), 1);
+        assert_eq!(wanted_title_priority(1, TitlePriorities::Most(1)), 1);
+        assert_eq!(wanted_title_priority(15, TitlePriorities::Most(1)), 15);
+        assert_eq!(wanted_title_priority(15, TitlePriorities::Flat), 0);
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none
