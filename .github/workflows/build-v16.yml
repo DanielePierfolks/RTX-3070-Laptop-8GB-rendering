@@ -1,3 +1,4 @@
+
 name: Build VIctory V16 (Windows - Intel Tiger Lake)
 
 on:
@@ -14,6 +15,7 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 90
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v5
@@ -24,35 +26,52 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Windows executable (Intel Tiger Lake)
+      # Do not set RUSTFLAGS globally.
+      # Apply Tiger Lake optimization only to the final executable.
+      - name: Build Windows executable (Tiger Lake)
         shell: pwsh
-        env:
-          RUSTFLAGS: "-C target-cpu=tigerlake"
         run: |
-          Write-Host "Building for Intel Tiger Lake: $env:RUSTFLAGS"
-          cargo build --locked --profile release-native -p victory --bin victory
+          $ErrorActionPreference = 'Stop'
+          Write-Host 'Building dependencies with the default target.'
+          Write-Host 'Applying target-cpu=tigerlake to victory.exe.'
+          cargo rustc --locked --profile release-native -p victory --bin victory -- -C target-cpu=tigerlake
+          if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
 
-      - name: Assemble portable build folder
+      - name: Assemble Windows build archive
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $PWD 'dist\VIctory-V16-Windows-TigerLake'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
+
           $exe = Join-Path $PWD 'target\release-native\victory.exe'
           if (!(Test-Path $exe)) { throw "Build output not found: $exe" }
-          Copy-Item $exe (Join-Path $out 'victory.exe')
-          Copy-Item 'scripts\rtx3070-v16\*' $out -Recurse -Force
+          Copy-Item $exe (Join-Path $out 'victory.exe') -Force
+
+          $scripts = Join-Path $PWD 'scripts\rtx3070-v16'
+          if (!(Test-Path $scripts)) { throw "Launcher scripts folder not found: $scripts" }
+          Copy-Item (Join-Path $scripts '*') $out -Recurse -Force
+
           @'
           VIctory V16 Windows build - Intel Tiger Lake
 
-          Built from this repository source using the pinned Rust toolchain.
-          Rust target CPU: tigerlake (Intel 11th Gen Tiger Lake, e.g. i7-11800H).
-          This archive contains the compiled executable and V16 launcher scripts.
-          It does NOT include game files, proprietary game assets, DLSS runtime
-          files, or DirectX Agility SDK binaries. Those must be supplied from
-          legitimate sources and placed according to the launcher's instructions.
+          Source: this repository snapshot, built with its pinned Rust toolchain.
+          Rust target CPU applied to the final victory.exe: tigerlake.
+          Cargo build scripts and host-side tools use the runner default target.
+
+          This archive contains the compiled executable and the repository's
+          RTX 3070 V16 launcher scripts. It does NOT include game files,
+          proprietary NVIDIA/AMD runtime DLLs, or Microsoft Agility SDK files.
+          Obtain required runtime components only from legitimate vendors
+          and follow the repository documentation.
+
+          This is a source build artifact, not a guarantee that all runtime
+          dependencies or game content are present or configured.
           '@ | Set-Content -Encoding UTF8 (Join-Path $out 'BUILD-INFO.txt')
-          Compress-Archive -Path $out -DestinationPath (Join-Path $PWD 'VIctory-V16-Windows-TigerLake.zip') -Force
+
+          $archive = Join-Path $PWD 'VIctory-V16-Windows-TigerLake.zip'
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+          Compress-Archive -Path $out -DestinationPath $archive -Force
 
       - name: Upload compiled package
         uses: actions/upload-artifact@v4
