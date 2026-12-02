@@ -1,13 +1,29 @@
 # VIctory-NVIDIA-3070-Laptop-8GB
 
-专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 深度调优的 **VIctory** Direct3D 12 兼容层分支，当前正式推荐版本为 **V16 FINAL（简体中文 F1 菜单）**。
+专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 进行实验性调优的 **VIctory** Direct3D 12 兼容层个人调试分支，当前代码快照为 **V16 FINAL（简体中文 F1 菜单）**。
 
 > **免责声明 / Asset Policy**  
 > 本仓库仅包含兼容层源代码、启动脚本与文档，**不包含任何游戏文件、二进制镜像、版权素材、NVIDIA/AMD 专有 DLL 或 Microsoft Agility SDK 文件**。所有提交文件均通过 `cargo xtask policy --staged` 静态资产策略检查。
 
 ---
 
-## 核心特性（V16 FINAL）
+## ⚠️ 重要现状说明：对照 PortWatch VI 标准，本仓库还远远没有达到可玩程度
+
+对照社区进度追踪站 **[PortWatch VI（https://portwatch-vi.xyz/#top）](https://portwatch-vi.xyz/#top)** 的公开评估标准（`Methodology` 与 `PortWatch Lab` 社区测试规则），**本仓库目前仅处于面向单款 8 GB 笔记本显卡的早期实验与排错阶段，远远没有达到真正“可玩 / 流畅游玩（Playing well）”或“完整可玩（Complete）”的程度**，请勿将其视为成熟可玩的 PC 移植版本。具体差距如下：
+
+| PortWatch VI 评估维度 | PortWatch VI 公开标准（`portwatch-vi.xyz/#top`） | 本仓库当前实际状态 | 结论 |
+| --- | --- | --- | --- |
+| **强制分辨率与帧生成禁令** | **`1440p → 4K`**（内部渲染 `2560×1440`、Quality 超分输出 `3840×2160`），**严禁任何帧生成**（DLSS FG / FSR FG / AFMF / Lossless Scaling，插帧比例 `>1%` 直接判无效） | 仅在 **Xbox Series S 配置 + 原生 1080p（`1920×1080`）** 下做过调试；高帧率脚本依赖 DLSS + `dlssg-sm86` 插帧（在 PortWatch Lab 规则下直接无效） | **未达标** |
+| **帧率门槛与画面计分线** | 无帧生成 **`30 FPS`** 才算达到性能满分线（参考 RTX 4070 / R7 7700X 级平台）；**低于 `20 FPS` 时画面还原度得分按 `fps / 20` 线性打折** | 即使降到 **1080p 原生（无 DLSS/无 FG）**，重负载场景仍只有 `17.1–20.3 FPS`（`2145`/`0648` 甚至低于 `20 FPS` 画面计分线），且受限于 3070 Laptop 8 GB 硬件算力 | **远未达标** |
+| **画质与光追（对标 Series X）** | 对标 **Xbox Series X** 11 项清单（光照、阴影、全精度贴图、人物面部、植被、水体、天空天气、反射、**Series X 级光追光照**、载具、HUD/地图/手机）；关闭光追直接扣减画面分 | 必须强制关闭硬件光追与 BVH 构建（`VICTORY_HW_RT=0`、`VICTORY_BVH_BUILDER=0`，每帧主动跳过 900+ 光追间接绘制），仅运行 Series S 规格，局部仍有室内单像素噪点与流送延迟 | **未达标** |
+| **完整流程与长时稳定性** | `Complete (100%)` 要求：**整部游戏可完整通关至演职员表、画质与主机一致、不低于 `30 FPS`、不崩溃**；`Story progress` 占 35% 权重 | 仅在早期 **4 个短时剧情存档片段（~100–135 秒）** 做过回归，**未验证完整主线通关与长时间连续游玩稳定性**，随时可能遇到未知崩溃、任务卡死或显存溢出 | **远未达标** |
+| **独立社区验证门槛** | 上榜与计入进度条需同一光追模式下 **`>= 25` 名独立测试者**、`>= 3` 种不同 GPU 型号及足够有效样本（`perfNeff >= 6`、`renderNeff >= 5`、`memoryNeff >= 5`）与截图/帧时间日志证据 | 仅在**单台本地开发机**（i7-11700T + RTX 3070 Laptop 8 GB + Win10 19045）验证，**无多机多卡社区验证** | **未上榜 / 未验证** |
+
+> **一句话总结**：在 PortWatch VI 的体系下，虽然“能进世界并控制角色”只是进度条前段门槛，但要达到 **“Playing well / Complete（`1440p → 4K`、无帧生成 `30+ FPS`、Series X 级光追画质、全程稳定通关、经独立社区多机验证）”**，本仓库无论在分辨率、原生帧率、光追完整性、主线通关覆盖还是社区验证上**都还差得很远**。本仓库仅供技术研究、调试参考与特定硬件实验使用。
+
+---
+
+## 实验性调优记录（V16 FINAL）
 
 - **五大核心痛点系统性修复（零着色器缓存失效）**：
   1. **长时运行零崩溃**：`HostList::close_refused` 切换新鲜闭合回退列表，彻底根除约 47 分钟偶发 `list.Reset 0x80070057` 崩溃；`Shadow` 对象创建移出 `BUFFERS.write()` 锁外。四存档（`0349` / `1449` / `2145` / `0648`）及 DLSS-G 2X 冒烟测试全部保持 **0 崩溃 / 0 OOM / 0 `past_budget` / 0 管线失败**。
@@ -28,8 +44,8 @@
 
 | 启动文件 | Profile | 渲染与帧生成配置 | 8 GB 显存策略 | 适用场景 |
 | --- | --- | --- | --- | --- |
-| [`Play-GTA6-V16.cmd`](scripts/rtx3070-v16/Play-GTA6-V16.cmd) | `Native1080p` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 关** | `ROOM=96%` / `KeepFree=512MB` / `SOFT_MB=0` | **最清晰无涂抹**，原生对比与画质基准 |
-| [`Play-GTA6-V16-QualityFG2X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-QualityFG2X.cmd) | `QualityFG2X` | Series S、**DLSS 质量（720p 原生）+ RTX 30 DLSS-G 2X** | `ROOM=92%` / `KeepFree=512MB` / `FGReserve=450MB` | **高画质 + 45–60 FPS**，日常推进剧情首选 |
+| [`Play-GTA6-V16.cmd`](scripts/rtx3070-v16/Play-GTA6-V16.cmd) | `Native1080p` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 关** | `ROOM=96%` / `KeepFree=512MB` / `SOFT_MB=0` | 原生 1080p 调试与画质对照（实测仅 ~17–21 FPS，远未达 30 FPS） |
+| [`Play-GTA6-V16-QualityFG2X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-QualityFG2X.cmd) | `QualityFG2X` | Series S、**DLSS 质量（720p 原生）+ RTX 30 DLSS-G 2X** | `ROOM=92%` / `KeepFree=512MB` / `FGReserve=450MB` | 个人测试体验（依赖插帧，不符合 PortWatch Lab 无帧生成标准） |
 | [`Play-GTA6-V16-FG2X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-FG2X.cmd) | `SmoothFG2X` | Series S、**DLSS 平衡 + RTX 30 DLSS-G 2X** | `ROOM=92%` / `KeepFree=512MB` / `FGReserve=450MB` | 画质与流畅度均衡 |
 | [`Play-GTA6-V16-Performance.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-Performance.cmd) | `Performance` | Series S、**DLSS 性能 + RTX 30 DLSS-G 2X** | `ROOM=92%` / `KeepFree=512MB` / `FGReserve=450MB` | 最高帧率，复杂室外/城区场景最流畅 |
 | [`Play-GTA6-V16-FG3X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡 + RTX 30 DLSS-G 3X（SM86）** | `ROOM=92%` / `KeepFree=512MB` / `FGReserve=512MB` | 高倍插帧模式（`MaxGeneratedFrames=3`） |
@@ -53,13 +69,13 @@
 | **V15-B6 CLEAN** | `v15b6-rtx3070` | `2145` / `0349` | `16.1` / `20.0` | `62.1` / `50.1 ms` (`86–91%`) | `6,561 / 6,437 MiB` | 双存档 PASS |
 | **V15-B8 FINAL2** | `v15b8-final2-zh-rtx3070` | `2145` / `0349` | `16.9` / `20.2`（`0349` 均 `20.9`） | `56.1–59.6` / `46.0–50.1 ms` (`87–92%`) | `6,603 / 6,558 MiB` | 双存档 PASS |
 | **V16-C** *(实验，已回滚)* | `v16c-rtx3070` | `2145` / `0349` | `16.5` / `19.8`（`AHEAD_GAP_KB=512` 降至 `15.7/19.0`） | `60.6` / `50.5 ms` (`85–90%`) | `6,717 / 6,427 MiB` | `0648` 视觉 PASS（含轻微早期流送），性能略逊 V16-B 故回滚 |
-| **V16 FINAL（推荐）** | `v16-rtx3070-release` | **`0349` 码头** | **`20.1` / `21.6`（尾段 `19.9–21.5`）** | **`46.5 ms` / `GPU 95–98%`** | `6,425 MiB` (`past_budget=0`) | 0 崩溃 / 0 OOM / 0 管线失败 |
-| **V16 FINAL（推荐）** | `v16-rtx3070-release` | **`1449` 室内** | **`20.3`（尾段 `20.1–21.1`）** | **`47.4 ms` / `GPU 96–98%`** | `6,550 MiB` (`past_budget=0`) | **PASS**（百叶窗提速 **26x**、木梁 **7x**、零黑死） |
-| **V16 FINAL（推荐）** | `v16-rtx3070-release` | **`2145` 海滩** | **`17.2`（尾段 `17.9`）** | **`55.7 ms` / `GPU 93–95%`** | `6,720 MiB` (`past_budget=0`) | **PASS**（纯 GPU 耗时 `-6.1 ms`，天空/阶段二无伪影） |
-| **V16 FINAL（推荐）** | `v16-rtx3070-release` | **`0648` 最新剧情** | **`17.1` / `18.3`**（启动器实测 `17.9`） | **`55.9 ms` / `GPU 89–93%`** | `6,686 MiB` (`past_budget=0`) | **PASS**（`+0f` 全贴图、零白模/零百叶窗闪烁/自然门洞光照） |
-| **V16 FINAL `QualityFG2X`** | `v16-rtx3070-release` | **`0648` 最新剧情** | **DLSS 质量 + SM86 FG 2X（`19/19` 插帧激活，`status 0x0`）** | `0.60–0.69 ms` DLSS | `FGReserve=450 MiB`（`past_budget=0`） | 0 崩溃 / 0 OOM，`dlssg_sm86.ini` 自动开关 `Enabled=1/0` |
+| **V16 FINAL（实验版）** | `v16-rtx3070-release` | **`0349` 码头** | **`20.1` / `21.6`（尾段 `19.9–21.5`）** | **`46.5 ms` / `GPU 95–98%`** | `6,425 MiB` (`past_budget=0`) | 0 崩溃 / 0 OOM / 0 管线失败 |
+| **V16 FINAL（实验版）** | `v16-rtx3070-release` | **`1449` 室内** | **`20.3`（尾段 `20.1–21.1`）** | **`47.4 ms` / `GPU 96–98%`** | `6,550 MiB` (`past_budget=0`) | **PASS**（百叶窗提速 **26x**、木梁 **7x**、零黑死；仍有轻微室内单像素噪点） |
+| **V16 FINAL（实验版）** | `v16-rtx3070-release` | **`2145` 海滩** | **`17.2`（尾段 `17.9`）** | **`55.7 ms` / `GPU 93–95%`** | `6,720 MiB` (`past_budget=0`) | **PASS**（低于 PortWatch `20 FPS` 画面满分门槛；局部植被有流送延迟） |
+| **V16 FINAL（实验版）** | `v16-rtx3070-release` | **`0648` 剧情片段** | **`17.1` / `18.3`**（启动器实测 `17.9`） | **`55.9 ms` / `GPU 89–93%`** | `6,686 MiB` (`past_budget=0`) | **PASS**（低于 `20 FPS` 门槛，仅验证短时片段，未验证主线通关） |
+| **V16 FINAL `QualityFG2X`** | `v16-rtx3070-release` | **`0648` 剧情片段** | **DLSS 质量 + SM86 FG 2X（`19/19` 插帧激活，`status 0x0`）** | `0.60–0.69 ms` DLSS | `FGReserve=450 MiB`（`past_budget=0`） | 依赖插帧，不符合 PortWatch Lab 无帧生成规则，仅作个人调试参考 |
 
-> 说明：在 RTX 3070 Laptop 8 GB 上，原生 1080p 无 DLSS 且不降画质时的纯 GPU 物理上限为 ~`20–21.5 FPS`（`0349`/`1449` GPU 利用率已达 `95–98%`）。如需 35–60 FPS 流畅游玩，推荐使用 [`Play-GTA6-V16-QualityFG2X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-QualityFG2X.cmd)。  
+> 说明：在 RTX 3070 Laptop 8 GB 上，原生 1080p 无 DLSS 时的实测仅 `17.1–21.6 FPS`，距离 PortWatch VI 的 `1440p → 4K` 无帧生成 `30+ FPS` 标准仍有巨大差距；[`Play-GTA6-V16-QualityFG2X.cmd`](scripts/rtx3070-v16/Play-GTA6-V16-QualityFG2X.cmd) 仅是通过插帧绕开原生算力瓶颈的个人实验脚本，不能代表已达到社区可玩标准。  
 > 完整 V9 → V16 FINAL 演进对比、逐版本 SHA-256 与回退指令请参阅 [`scripts/rtx3070-v16/VERSION-HISTORY.md`](scripts/rtx3070-v16/VERSION-HISTORY.md)。
 
 ---
