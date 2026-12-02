@@ -1206,22 +1206,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = ahead_runs(&pieces, ahead_gap());
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
